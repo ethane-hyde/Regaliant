@@ -484,6 +484,9 @@ pub struct Reg {
     /// The depth-stencil image each stencil plane the draws bind belongs to
     /// (`note_stencil`), as main's `stencil_of`.
     stencil_of: HashMap<u64, ImageKey>,
+    /// The sampled heap indices that hold (or wait in a round of `Linger` for) a stencil view:
+    /// their owner is a depth image, and they are no depth views (`view_is_depth`).
+    stencil_idx: HashSet<u32>,
     /// The images bound, targeted or fed since the last sync: the working
     /// set `release_unused` keeps.
     used: HashSet<ImageKey>,
@@ -1550,16 +1553,32 @@ impl Reg {
     /// A depth target's stencil plane at `plane` belongs to the image of
     /// `key`: textures there sample its stencil aspect, as main samples a
     /// rendered stencil (an R8_UINT image of their own would never see the
-    /// draws' stencil). Views made over the plane before are made again.
-    pub fn note_stencil(&mut self, plane: u64, key: &ImageKey) {
+    /// draws' stencil). Views made over the plane before are made again: those work the GPU has not
+    /// finished may read once it is past that work (`Linger`), as a new image's. (Written at once,
+    /// the menus' TAA of the frame before read the stencil of a 3840x2160 depth image as it was
+    /// made, before its memory was mapped: on AMD's driver the device was lost as the character
+    /// creator opened, 2 of ~33 runs, each fault in that image's stencil plane.)
+    pub fn note_stencil(&mut self, ex: &Exec, plane: u64, key: &ImageKey) {
         let k = self.resolved(key);
         if plane == 0 || self.stencil_of.get(&plane) == Some(&k) {
             return;
         }
         self.stencil_of.insert(plane, k);
         let stale: Vec<u32> = self.by_base.get(&plane).into_iter().flatten().filter(|e| !e.1).map(|e| e.0).collect();
+        let from = ex.pending_from().saturating_sub(1);
+        let mut busy: Vec<(u32, bool)> = Vec::new();
         for i in stale {
-            self.made.remove(&(i, 0));
+            if linger_on() && self.made.is_ok(i, 0) && self.idx_flip[0].get(i as usize).is_some_and(|&f| f > 0 && f >= from) {
+                busy.push((i, false));
+            } else {
+                self.made.remove(&(i, 0));
+            }
+        }
+        if !busy.is_empty() {
+            for &(i, st) in &busy {
+                self.linger_drop(i, st);
+            }
+            self.linger_begin(None, busy, "another image's stencil at their plane");
         }
     }
 
@@ -2893,8 +2912,11 @@ impl Reg {
         Ok(())
     }
 
-    /// Heap index `i` holds no image's view now (a dummy's, a stencil plane's): `idx_owner`.
+    /// Heap index `i` holds no image's view now (a dummy's): `idx_owner`.
     fn idx_owner_clear(&mut self, i: u32, storage: bool) {
+        if !storage {
+            self.stencil_idx.remove(&i);
+        }
         if let Some(o) = self.idx_owner[storage as usize].get_mut(i as usize) {
             *o = None;
         }
@@ -3017,8 +3039,17 @@ impl Reg {
                 self.views.push(v);
                 self.stats.views += 1;
                 self.stats.stencil_views += 1;
-                ex.heap_put_ordered(HEAP_SAMPLED, i, v, vk::Sampler::null());
-                self.idx_owner_clear(i, false);
+                // (As any image's view: held from the heap while a round of `Linger` makes it, and
+                // one of its image's, given up with it.)
+                match self.defer_writes.as_mut() {
+                    Some(w) => w.push((HEAP_SAMPLED, i, v)),
+                    None => {
+                        ex.heap_put_ordered(HEAP_SAMPLED, i, v, vk::Sampler::null());
+                        self.slot_check(ex, i, false, &dk);
+                    }
+                }
+                self.own_view(i, false, dk, vec![v]);
+                self.stencil_idx.insert(i);
                 return Ok(());
             }
         }
@@ -3232,6 +3263,16 @@ impl Reg {
         if self.defer_writes.is_none() {
             self.slot_check(ex, i, storage, &key);
         }
+        self.own_view(i, storage, key, made_views);
+        if !storage {
+            self.stencil_idx.remove(&i);
+        }
+        Ok(())
+    }
+
+    /// Heap index `i` holds (or will, `Linger`) a view of `key`'s image: its owner, the views
+    /// made for it destroyed with the image.
+    fn own_view(&mut self, i: u32, storage: bool, key: ImageKey, views: Vec<vk::ImageView>) {
         let owners = &mut self.idx_owner[storage as usize];
         if owners.len() <= i as usize {
             owners.resize((i as usize + 1).next_power_of_two(), None);
@@ -3239,10 +3280,9 @@ impl Reg {
         owners[i as usize] = Some(key);
         let users = self.view_users.entry(key).or_default();
         match users.iter_mut().find(|e| e.0 == i && e.1 == storage) {
-            Some(e) => e.2.extend(made_views),
-            None => users.push((i, storage, made_views)),
+            Some(e) => e.2.extend(views),
+            None => users.push((i, storage, views)),
         }
-        Ok(())
     }
 
     /// Whether the GPU's image `k` may hold content a later flip reads: one of its sampled views
@@ -3455,7 +3495,7 @@ impl Reg {
     /// image retired once the GPU passes the work recorded so far; a later use makes them again,
     /// filled from main's cache or over main's memory). A use: a heap index of one of its views
     /// made ready, or a draw to it or a depth feed into it (`last_drawn`). Not a depth image whose
-    /// stencil plane the draws sample (its stencil views are not the image's view users), nor
+    /// stencil plane the draws bind (`stencil_of`), nor
     /// one not yet filled. Returns the images and bytes given back.
     /// At most `max` a call, the longest unused first.
     /// (`max_bytes`: given back the longest unused first until that many bytes, under the budget's
@@ -3879,7 +3919,7 @@ impl Reg {
     /// surfaces; a made view is not made again by `prepare`): a depth-compare program's command
     /// binding it takes its variant that compares on the GPU's sampler (`exec::Run::depth_entries`).
     pub fn view_is_depth(&self, i: u32) -> bool {
-        i != 0 && self.made.is_ok(i, 0) && self.idx_owner[0].get(i as usize).copied().flatten().is_some_and(|k| crate::gpu::images::is_depth(k.format))
+        i != 0 && self.made.is_ok(i, 0) && self.idx_owner[0].get(i as usize).copied().flatten().is_some_and(|k| crate::gpu::images::is_depth(k.format)) && !self.stencil_idx.contains(&i)
     }
 
     /// The image sampled heap index `i`'s view was made of, and whether that view is made and

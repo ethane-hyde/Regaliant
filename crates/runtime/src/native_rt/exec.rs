@@ -25862,7 +25862,7 @@ impl Lister {
         if let Some((s, _)) = &p.depth {
             self.img.feed_depth(&mut self.ex, &s.key).map_err(|e| format!("depth target's feed: {e}"))?;
             if !same {
-                self.img.note_stencil(s.stencil, &s.key);
+                self.img.note_stencil(&self.ex, s.stencil, &s.key);
             }
         }
         let ds_clear = p.ds_clear.map(|(z, s, d, st)| {
