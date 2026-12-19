@@ -96,6 +96,28 @@ const FIXES: &[Fix] = &[
         why: "a worker that runs a job is busy again",
         only_with: None,
     },
+    // BPE's push of jobs (eboot+0x83aff0), once for each job it lists (`mov rsi,r13; imul
+    // r15,rcx,160h`), just before the job goes into its queue.
+    Fix {
+        name: "idle job workers wake (push)",
+        offset: 0x83b0fb,
+        from: (10, 0x39ed30e6fdf50b6d),
+        change: Change::Hook { at: 0, handler: crate::jobidle::push_hook },
+        kind: "shared-PC adaptation, `tune job_nap`",
+        why: "a job pushed while its pusher runs on waited for a sleeping worker's next look",
+        only_with: None,
+    },
+    // BPE's signal of a counter (eboot+0x83ab40), for each job it frees (`mov rax,[r15+0AA0h]`),
+    // just before the job goes back into its queue.
+    Fix {
+        name: "idle job workers wake (signal)",
+        offset: 0x83ad09,
+        from: (7, 0x3d752cc9535796a0),
+        change: Change::Hook { at: 0, handler: crate::jobidle::push_hook },
+        kind: "shared-PC adaptation, `tune job_nap`",
+        why: "a job freed by another's end waited for a sleeping worker's next look",
+        only_with: None,
+    },
     // Raw mouse look (`camhook`, FINDINGS.md 2026-10-21 evening): the camera
     // stick reader (eboot+0x18bd60) after it loaded the stick into rdx: `mov
     // edi,[rbx+74h]; mov rsi,[rbx]` (rbx the camera's work context).

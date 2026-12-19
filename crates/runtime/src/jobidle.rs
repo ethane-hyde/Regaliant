@@ -33,6 +33,10 @@
 //! without the watcher and without wakes, the arrivals' window ran 4-6% slower.
 //! Wakes at the title's job pushes and a short watch after a job were tried
 //! and not kept (NATIVE-TRIED.md 2026-12-07).
+//!
+//! Naps (`tune job_nap`, 2026-12-19): all but `tune job_sentinels` of the sleeping workers sleep
+//! 10 ms, not 200 us, as their looks slow the workers with jobs; with them the wakes at a push
+//! pay (`tune job_push_wake`, `push_hook`).
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -47,7 +51,32 @@ static WATCHED: AtomicBool = AtomicBool::new(false);
 /// (`DS_IDLE_CENSUS=1`: polling, watching and the sleeps' overhead), wakes
 /// sent at a job's run, at a label, sleeps ended by a wake, and wakes left
 /// out while a worker was looking (`wake_idle`)].
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// [11]: wakes sent at a job's push or release (`push_hook`).
+static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// The workers asleep for `job_sleep` at a time, while the others nap (`tune job_nap`).
+static SENTINELS: AtomicU64 = AtomicU64::new(0);
+
+/// How long this worker sleeps, in us, and whether as a sentinel (given back as it wakes).
+fn sleep_length(short: u64, nap: u64, sentinels: u64) -> (u64, bool) {
+    if nap <= short {
+        return (short, false);
+    }
+    if SENTINELS.fetch_add(1, Ordering::AcqRel) < sentinels {
+        return (short, true);
+    }
+    SENTINELS.fetch_sub(1, Ordering::AcqRel);
+    (nap, false)
+}
+
+/// A job about to go into its queue, pushed or freed by a counter (`tune job_push_wake`): a
+/// sleeping worker woken for it. The pusher often runs on for long, and with the workers napping
+/// nobody would look.
+pub extern "sysv64" fn push_hook(_: *const u64, _: u32) {
+    if crate::gpu::tune::job_push_wake() && ASLEEP.load(Ordering::Relaxed) != 0 && wake_wanted() {
+        wake_one(11);
+    }
+}
 
 /// The workers looking for work, awake: in a streak without work that has not
 /// slept yet (its first `job_idle` us).
@@ -132,6 +161,53 @@ pub fn wake_label() {
     }
 }
 
+/// The jobs' trace (`jobtrace on`, diagnosis): (the log's clock in us, the worker's thread, the
+/// job's function or 0 as the worker finds nothing more to run, the job with bit 0 set where it
+/// goes on after a wait). `jobtrace off` writes it to the run's jobtrace.txt, for
+/// `scripts/title-jobs.py`.
+static TRACING: AtomicBool = AtomicBool::new(false);
+static TRACE: parking_lot::Mutex<Vec<(f64, u32, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+fn trace(function: u64, job: u64) {
+    let e = (crate::log::elapsed_ms() * 1000.0, unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, function, job);
+    TRACE.lock().push(e);
+}
+
+/// The function of the job at `job` (its method pointer pairs at +8/+10h or +48h/+50h, an odd
+/// one an offset in the object's method table) and whether it goes on after a wait (+158h its
+/// fiber).
+unsafe fn job_function(job: u64) -> (u64, bool) {
+    let at = |o: u64| unsafe { ((job + o) as *const u64).read_volatile() };
+    let (mut object, mut f) = if at(8) | at(0x10) != 0 { (at(8).wrapping_add(at(0x18)), at(0x10)) } else { (at(0x48).wrapping_add(at(0x58)), at(0x50)) };
+    if f & 1 != 0 && crate::mem::readable(object, 8) {
+        object = unsafe { (object as *const u64).read_volatile() }.wrapping_add(f - 1);
+        if crate::mem::readable(object, 8) {
+            f = unsafe { (object as *const u64).read_volatile() };
+        }
+    }
+    (f, at(0x158) != 0)
+}
+
+/// The control command `jobtrace on|off`.
+pub fn trace_control(on: bool) -> Result<(), String> {
+    if on {
+        TRACE.lock().clear();
+        TRACING.store(true, Ordering::Release);
+        return Ok(());
+    }
+    TRACING.store(false, Ordering::Release);
+    let events = std::mem::take(&mut *TRACE.lock());
+    let dir = crate::run_dir().ok_or("no run folder")?;
+    let mut s = String::with_capacity(events.len() * 48);
+    for (t, tid, f, job) in &events {
+        let name = if *f == 0 { "-".to_string() } else { crate::loader::describe_addr(*f) };
+        s.push_str(&format!("{t:.1}\t{tid}\t{name}\t{job:x}\n"));
+    }
+    std::fs::write(dir.join("jobtrace.txt"), s).map_err(|e| e.to_string())?;
+    crate::info!("jobtrace: {} events written", events.len());
+    Ok(())
+}
+
 /// A worker's streak without work.
 #[derive(Clone, Copy, Default)]
 struct Streak {
@@ -177,6 +253,9 @@ fn nothing_found() {
     if st.since == 0 {
         st.since = now;
         LOOKING.fetch_add(1, Ordering::Relaxed);
+        if TRACING.load(Ordering::Relaxed) {
+            trace(0, 0);
+        }
         if crate::gpu::threadcpu::idle_census() {
             st.cycles = crate::gpu::threadcpu::own_cycles();
         }
@@ -206,7 +285,8 @@ fn nothing_found() {
         LOOKING.fetch_sub(1, Ordering::Relaxed);
     }
     let t = std::time::Instant::now();
-    let d = std::time::Duration::from_micros(crate::gpu::tune::job_sleep().max(1));
+    let (us, sentinel) = sleep_length(crate::gpu::tune::job_sleep().max(1), crate::gpu::tune::job_nap(), crate::gpu::tune::job_sentinels());
+    let d = std::time::Duration::from_micros(us);
     match my_slot().filter(|_| wake_mode() > 0) {
         Some(s) => {
             ASLEEP.fetch_or(1u64 << s, Ordering::AcqRel);
@@ -217,6 +297,9 @@ fn nothing_found() {
             }
         }
         None => crate::thread::short_sleep(d),
+    }
+    if sentinel {
+        SENTINELS.fetch_sub(1, Ordering::AcqRel);
     }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -245,8 +328,13 @@ pub extern "sysv64" fn wait_hook(_: *const u64, _: u32) {
     nothing_found();
 }
 
-/// The worker runs a job: its streak ends (a watcher stops watching).
-pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
+/// The worker runs a job (r15): its streak ends (a watcher stops watching).
+pub extern "sysv64" fn run_hook(regs: *const u64, _: u32) {
+    if TRACING.load(Ordering::Relaxed) {
+        let job = unsafe { regs.add(15).read() };
+        let (f, resumed) = unsafe { job_function(job) };
+        trace(f.max(1), job | resumed as u64);
+    }
     crate::placement::note(&|| crate::log::thread_name());
     if crate::gpu::tune::job_idle() != 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
@@ -281,7 +369,7 @@ pub fn status() -> String {
     let v: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let census = if crate::gpu::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::gpu::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
     format!(
-        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us, `DS_JOB_WAKE` {}): {} failed takes, {} sleeps ({:.1} s asleep, {} ended by a wake), {} jobs run ({} after a sleep), {} watches, wakes sent {} at a job's run and {} at a label, {} left out while a worker looked{census}\n",
+        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us, `DS_JOB_WAKE` {}): {} failed takes, {} sleeps ({:.1} s asleep, {} ended by a wake), {} jobs run ({} after a sleep), {} watches, wakes sent {} at a job's run and {} at a label, {} at a push, {} left out while a worker looked{census}\n",
         crate::gpu::tune::job_idle(),
         crate::gpu::tune::job_sleep(),
         crate::gpu::tune::job_watch(),
@@ -295,6 +383,23 @@ pub fn status() -> String {
         v[2],
         v[7],
         v[8],
+        v[11],
         v[10]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_sentinels_sleep_short() {
+        assert_eq!(sleep_length(200, 0, 1), (200, false));
+        assert_eq!(sleep_length(200, 10_000, 1), (200, true));
+        assert_eq!(sleep_length(200, 10_000, 1), (10_000, false));
+        // (The sentinel awake again: the next to sleep takes its place.)
+        SENTINELS.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(sleep_length(200, 10_000, 1), (200, true));
+        SENTINELS.fetch_sub(1, Ordering::AcqRel);
+    }
 }

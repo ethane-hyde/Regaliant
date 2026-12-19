@@ -32,7 +32,10 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 190] = [
+    /// `job_nap`'s place in `ALL`, `job_sentinels` and `job_push_wake` after it.
+    const NAP: usize = 190;
+
+    static ALL: [Tunable; 193] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -223,6 +226,9 @@ pub mod tune {
         Tunable { name: "tick_lead", env: "DS_TICK_LEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
+        Tunable { name: "job_nap", env: "DS_JOB_NAP", default: 10_000, value: AtomicU64::new(UNSET) },
+        Tunable { name: "job_sentinels", env: "DS_JOB_SENTINELS", default: 3, value: AtomicU64::new(UNSET) },
+        Tunable { name: "job_push_wake", env: "DS_JOB_PUSH_WAKE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1216,6 +1222,30 @@ pub mod tune {
     #[inline]
     pub fn job_sleep() -> u64 {
         get(100)
+    }
+
+    /// Microseconds the sleeping workers past the first `job_sentinels` sleep instead of
+    /// `job_sleep` (0: all `job_sleep`): woken by new work, not by looking for it. Idle workers'
+    /// looks slow those at work: 10 ms with 3 sentinels and `job_push_wake` -0.27 ms a frame over
+    /// seven views (-0.75 at the heaviest, none worse), 49.6 to 52.0 fps walking (three pairs,
+    /// docs/perf/resultados.md, 2026-12-19); longer sleeps without the wakes lost at the light
+    /// views.
+    #[inline]
+    pub fn job_nap() -> u64 {
+        get(NAP)
+    }
+
+    /// The sleeping workers that look every `job_sleep` while the others nap: for the jobs that
+    /// wait for a value in memory, which nothing signals.
+    #[inline]
+    pub fn job_sentinels() -> u64 {
+        get(NAP + 1)
+    }
+
+    /// A sleeping worker woken for each job pushed or freed (`jobidle::push_hook`).
+    #[inline]
+    pub fn job_push_wake() -> bool {
+        get(NAP + 2) != 0
     }
 
     /// Microseconds one such worker at a time looks without sleeps (the

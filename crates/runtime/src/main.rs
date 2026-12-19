@@ -1391,6 +1391,14 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     _ => Err("usage: engine reset|report".into()),
                 }
             }
+            "jobtrace" => {
+                // `jobtrace on|off`: the title's jobs by worker and time, to the run's jobtrace.txt.
+                match parts.next() {
+                    Some("on") => jobidle::trace_control(true),
+                    Some("off") => jobidle::trace_control(false),
+                    _ => Err("usage: jobtrace on|off".into()),
+                }
+            }
             "profile" => {
                 // `profile reset` restarts the DS_PROFILE_GPU sampling and
                 // dispatch timings; `profile report` logs them.
