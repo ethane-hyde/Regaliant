@@ -131,10 +131,17 @@ const DEDICATED_MIN: u64 = 1 << 20;
 /// range goes back to its slab (`give_back`), the GPU done with it. Bigger images, and those the
 /// driver wants alone, keep memory of their own. `DS_NATIVE_IMAGE_SLABS=0`: as before, images of
 /// 1 MiB or more memory of their own, smaller ones in blocks never given back.
-const SLAB: u64 = 256 << 20;
-const OWN_MIN: u64 = SLAB / 8;
-/// A slab's bytes, for the registry's draining of the emptiest slabs (`Reg::evict_slabs`).
-pub const SLAB_BYTES: u64 = SLAB;
+///
+/// 64 MiB a slab since 2026-12-20: at 256 MiB, ~1.0 of 2.5 GB of them held nothing (the slab made
+/// ahead of each type, and what a level's load left part empty), and an 8 GB card with frame
+/// generation was over its budget for it (docs/perf/resultados.md).
+const SLAB: u64 = 64 << 20;
+const OWN_MIN: u64 = SLAB / 4;
+/// A sparse texture's largest level of one layer (its parts lie in ranges of `SPARSE_RANGE`).
+const SPARSE_LEVEL_MAX: u64 = 128 << 20;
+/// The holes in the slabs from which the registry drains the emptiest (`Reg::evict_slabs`): a slab's
+/// bytes while they were 256 MiB, kept as they got smaller, or a few holes would set it off.
+pub const SLAB_BYTES: u64 = 256 << 20;
 
 /// The levels an image of `d`'s extent has at most (its whole chain down to 1x1): a T#'s MAX_MIP
 /// may name more (a 4x4 texture of 7 levels), levels past the chain the hardware keeps as more
@@ -1429,7 +1436,7 @@ impl Exec {
             (_, None) => Some("no device memory type".to_string()),
             (Some(c), _) if c.image_mip_tail_first_lod == 0 => Some("all of it in the mip tail".to_string()),
             (Some(c), _) if c.format_properties.image_granularity.width == 0 || c.format_properties.image_granularity.height == 0 || page > SPARSE_RANGE => Some(format!("a sparse block of {page} bytes, {}x{}", c.format_properties.image_granularity.width, c.format_properties.image_granularity.height)),
-            (Some(c), _) if (d.width.div_ceil(c.format_properties.image_granularity.width) as u64 * d.height.div_ceil(c.format_properties.image_granularity.height) as u64 * page) > SLAB / 2 => Some("a level larger than half a slab".to_string()),
+            (Some(c), _) if (d.width.div_ceil(c.format_properties.image_granularity.width) as u64 * d.height.div_ceil(c.format_properties.image_granularity.height) as u64 * page) > SPARSE_LEVEL_MAX => Some("a level larger than half a slab".to_string()),
             _ => None,
         };
         if let Some(w) = why {
