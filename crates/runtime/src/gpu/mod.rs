@@ -226,7 +226,7 @@ pub mod tune {
         Tunable { name: "tick_lead", env: "DS_TICK_LEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
-        Tunable { name: "job_nap", env: "DS_JOB_NAP", default: 10_000, value: AtomicU64::new(UNSET) },
+        Tunable { name: "job_nap", env: "DS_JOB_NAP", default: 2_000, value: AtomicU64::new(UNSET) },
         Tunable { name: "job_sentinels", env: "DS_JOB_SENTINELS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "job_push_wake", env: "DS_JOB_PUSH_WAKE", default: 1, value: AtomicU64::new(UNSET) },
     ];
@@ -1229,7 +1229,8 @@ pub mod tune {
     /// looks slow those at work: 10 ms with 3 sentinels and `job_push_wake` -0.27 ms a frame over
     /// seven views (-0.75 at the heaviest, none worse), 49.6 to 52.0 fps walking (three pairs,
     /// docs/perf/resultados.md, 2026-12-19); longer sleeps without the wakes lost at the light
-    /// views.
+    /// views. 2 ms here: a job only some workers may run can wait a whole nap, the worker woken
+    /// for it not one of them.
     #[inline]
     pub fn job_nap() -> u64 {
         get(NAP)

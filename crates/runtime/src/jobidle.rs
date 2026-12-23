@@ -35,7 +35,7 @@
 //! and not kept (NATIVE-TRIED.md 2026-12-07).
 //!
 //! Naps (`tune job_nap`, 2026-12-19): all but `tune job_sentinels` of the sleeping workers sleep
-//! 10 ms, not 200 us, as their looks slow the workers with jobs; with them the wakes at a push
+//! 2 ms, not 200 us, as their looks slow the workers with jobs; with them the wakes at a push
 //! pay (`tune job_push_wake`, `push_hook`).
 
 use std::cell::Cell;
@@ -234,7 +234,7 @@ pub fn enable_naps() {
 }
 
 /// How long the workers past the sentinels nap, in us (`tune job_nap`); 0 where nothing would wake
-/// them: a hook not installed, `DS_JOB_PUSH_WAKE=0` or `DS_JOB_WAKE=0`.
+/// them: no slot left for the worker, a hook not installed, `DS_JOB_PUSH_WAKE=0` or `DS_JOB_WAKE=0`.
 fn nap() -> u64 {
     if NAPS.load(Ordering::Relaxed) && crate::gpu::tune::job_push_wake() && wake_mode() > 0 {
         crate::gpu::tune::job_nap()
@@ -303,7 +303,7 @@ fn nothing_found() {
         LOOKING.fetch_sub(1, Ordering::Relaxed);
     }
     let t = std::time::Instant::now();
-    let (us, sentinel) = sleep_length(crate::gpu::tune::job_sleep().max(1), nap(), crate::gpu::tune::job_sentinels());
+    let (us, sentinel) = sleep_length(crate::gpu::tune::job_sleep().max(1), if my_slot().is_some() { nap() } else { 0 }, crate::gpu::tune::job_sentinels());
     let d = std::time::Duration::from_micros(us);
     match my_slot().filter(|_| wake_mode() > 0) {
         Some(s) => {
