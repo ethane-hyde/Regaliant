@@ -15,7 +15,7 @@ jobs:
         with:
           name: regaliant-amd-tuning
           path: new
-          run-id: 51326938455
+          run-id: 51338734777
           github-token: ${{ github.token }}
       - shell: pwsh
         run: |
@@ -24,7 +24,7 @@ jobs:
           Get-ChildItem -Recurse new, old -File | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 200
           Get-Content new\SOURCE.txt
           $t = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes("$pwd\new\regaliant.exe"))
-          foreach ($s in 'DS_NATIVE_DCC','DS_TRIM_EFFECTS','DS_TRIM_DISTANCE','DS_INDEX_CULLING','DS_NATIVE_PORTABLE','DS_NATIVE_WAVESG','spot shadow thresholds','D:\a\') { "$s : $($t.Contains($s))" }
+          foreach ($s in 'DS_NATIVE_DCC','DS_TRIM_EFFECTS','DS_TRIM_DISTANCE','DS_INDEX_CULLING','DS_JOB_NAP','DS_JOB_PUSH_WAKE','DS_JOB_SENTINELS','DS_NATIVE_PORTABLE','DS_NATIVE_WAVESG','spot shadow thresholds','D:\a\') { "$s : $($t.Contains($s))" }
           $db = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
           $imp = { param($f) & $db /imports $f | Select-String '^\s+\S+\.dll$' | ForEach-Object { $_.Line.Trim().ToLower() } | Sort-Object -Unique }
           $a = & $imp new\regaliant.exe; $b = & $imp old\regaliant.exe
