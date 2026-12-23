@@ -137,8 +137,8 @@ const DEDICATED_MIN: u64 = 1 << 20;
 /// generation was over its budget for it (docs/perf/resultados.md).
 const SLAB: u64 = 64 << 20;
 const OWN_MIN: u64 = SLAB / 4;
-/// A sparse texture's largest level of one layer (its parts lie in ranges of `SPARSE_RANGE`).
-const SPARSE_LEVEL_MAX: u64 = 128 << 20;
+/// A sparse texture's largest level of one layer: it is bound to one range of a slab (`place`).
+const SPARSE_LEVEL_MAX: u64 = SLAB;
 /// The holes in the slabs from which the registry drains the emptiest (`Reg::evict_slabs`): a slab's
 /// bytes while they were 256 MiB, kept as they got smaller, or a few holes would set it off.
 pub const SLAB_BYTES: u64 = 256 << 20;
@@ -948,6 +948,9 @@ impl ImageArena {
     /// driver refuses a new slab for want of video memory, in a slab of type `sys` instead (system
     /// memory's, `Gpu::system_memory_type`), those with room first.
     fn place(&mut self, d: &ash::Device, mt: u32, sys: Option<u32>, need: u64, align: u64) -> Result<(u32, u64, vk::DeviceMemory), String> {
+        if need > SLAB {
+            return Err(format!("{need} bytes, more than an image slab"));
+        }
         // (The fullest slab with room first, its smallest fitting range: the emptier slabs then
         // empty as their images are given back, and are freed, `give_back`. By the smallest range
         // alone, a nearly empty slab with a range that fitted kept taking new images.)
@@ -1436,7 +1439,7 @@ impl Exec {
             (_, None) => Some("no device memory type".to_string()),
             (Some(c), _) if c.image_mip_tail_first_lod == 0 => Some("all of it in the mip tail".to_string()),
             (Some(c), _) if c.format_properties.image_granularity.width == 0 || c.format_properties.image_granularity.height == 0 || page > SPARSE_RANGE => Some(format!("a sparse block of {page} bytes, {}x{}", c.format_properties.image_granularity.width, c.format_properties.image_granularity.height)),
-            (Some(c), _) if (d.width.div_ceil(c.format_properties.image_granularity.width) as u64 * d.height.div_ceil(c.format_properties.image_granularity.height) as u64 * page) > SPARSE_LEVEL_MAX => Some("a level larger than half a slab".to_string()),
+            (Some(c), _) if (d.width.div_ceil(c.format_properties.image_granularity.width) as u64 * d.height.div_ceil(c.format_properties.image_granularity.height) as u64 * page) > SPARSE_LEVEL_MAX => Some("a level larger than a slab".to_string()),
             _ => None,
         };
         if let Some(w) = why {

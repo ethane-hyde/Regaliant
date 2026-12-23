@@ -889,11 +889,16 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         }
     }
     // The idle job workers' sleep needs all three of its hooks.
-    if (1..=3).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
+    let applied = |name: &str| FIXES.iter().zip(&APPLIED).filter(|(f, _)| f.name.starts_with(name)).all(|(_, a)| a.load(Ordering::Relaxed));
+    if applied("idle job workers sleep") {
         crate::jobidle::enable();
+        // (And their naps the wakes at a push and a signal.)
+        if applied("idle job workers wake") {
+            crate::jobidle::enable_naps();
+        }
     }
     // Raw mouse look needs both of its hooks.
-    if (4..=5).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
+    if applied("raw mouse look (stick)") && applied("raw mouse look (angles)") {
         crate::camhook::enable();
     }
 }

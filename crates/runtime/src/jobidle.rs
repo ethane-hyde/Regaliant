@@ -225,6 +225,24 @@ thread_local! {
     static STREAK: Cell<Streak> = const { Cell::new(Streak { since: 0, watching: 0, slept: false, cycles: 0 }) };
 }
 
+/// The hooks that wake a napping worker are in place too (`push_hook`).
+static NAPS: AtomicBool = AtomicBool::new(false);
+
+/// Called once they are installed.
+pub fn enable_naps() {
+    NAPS.store(true, Ordering::Release);
+}
+
+/// How long the workers past the sentinels nap, in us (`tune job_nap`); 0 where nothing would wake
+/// them: a hook not installed, `DS_JOB_PUSH_WAKE=0` or `DS_JOB_WAKE=0`.
+fn nap() -> u64 {
+    if NAPS.load(Ordering::Relaxed) && crate::gpu::tune::job_push_wake() && wake_mode() > 0 {
+        crate::gpu::tune::job_nap()
+    } else {
+        0
+    }
+}
+
 /// Called once the hooks are installed.
 pub fn enable() {
     READY.store(true, Ordering::Release);
@@ -285,7 +303,7 @@ fn nothing_found() {
         LOOKING.fetch_sub(1, Ordering::Relaxed);
     }
     let t = std::time::Instant::now();
-    let (us, sentinel) = sleep_length(crate::gpu::tune::job_sleep().max(1), crate::gpu::tune::job_nap(), crate::gpu::tune::job_sentinels());
+    let (us, sentinel) = sleep_length(crate::gpu::tune::job_sleep().max(1), nap(), crate::gpu::tune::job_sentinels());
     let d = std::time::Duration::from_micros(us);
     match my_slot().filter(|_| wake_mode() > 0) {
         Some(s) => {
