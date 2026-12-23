@@ -1,0 +1,22 @@
+# Every unit test on Windows, of upstream's 0.2.3 and of the tuning branch, to compare the two.
+name: full-tests
+on:
+  push:
+    branches: [full-tests]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [d5165138f52acd73058d87da43bd8fa406a0dc86, amd-tuning]
+        crates: ["-p dsport", "-p native -p rdna -p dsconfig -p sce-elf -p launcher"]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - run: cargo test --locked --no-fail-fast --target x86_64-pc-windows-msvc ${{ matrix.crates }}
