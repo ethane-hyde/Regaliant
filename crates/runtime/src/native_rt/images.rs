@@ -3161,7 +3161,11 @@ impl Reg {
         self.used.insert(key);
         let img_storage = self.images[&key].n.storage;
         let fmt = if depth_key.is_some() { key.format } else { view_format(tformat, storage, view.class) };
-        self.take_format(ex, &key, fmt)?;
+        // (Not made again for want of memory: tried at the view's next use, not failed for good.)
+        if let Err(e) = self.take_format(ex, &key, fmt) {
+            self.unreadable_view.insert((i, storage as u32));
+            return Err(e);
+        }
         // The view type the shader's variable has, with the T#'s layers.
         let (vt, base_layer, layers) = match view.dim {
             ImageDim::D3 => (vk::ImageViewType::TYPE_3D, 0, 1),

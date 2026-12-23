@@ -26280,6 +26280,16 @@ fn run(rx: Receiver<Msg>) {
         // (The performance overlay's card, `perfhud`: NVML's device matched by it, and its video
         // memory from this device's budget.)
         crate::perfhud::set_device(unsafe { g.instance.get_physical_device_properties(g.pdev) }.vendor_id, g.device_uuid);
+        // (The overlay's GPU load by Windows' counters, `hostload`: AMD's and Intel's cards have no
+        // NVML, and main's device, which named the card before, is not made with this renderer.)
+        {
+            let mut idp = ash::vk::PhysicalDeviceIDProperties::default();
+            let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut idp);
+            unsafe { g.instance.get_physical_device_properties2(g.pdev, &mut p2) };
+            if idp.device_luid_valid == ash::vk::TRUE {
+                crate::hostload::set_adapter_luid(idp.device_luid);
+            }
+        }
         let _ = super::BUDGET.set(g.budget());
         crate::info!("native exec: the Vulkan devices: {}; the executor's: {}; the wave as one subgroup (NATIVE-DESIGN.md 10): {}", g.devices, g.name, if ::native::gpu::WAVE_SG.load(Ordering::Relaxed) { "on" } else { "off" });
         // (Its pipelines, translations and kept variants in `native_cache()`: a checkout's
