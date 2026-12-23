@@ -269,8 +269,25 @@ pub static REFUSED_ON_PURPOSE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// The wave as one subgroup (`rdna::translate::Spec::wave_sg`, NATIVE-DESIGN.md 10) for the
 /// programs lockstep mode takes: on where every compute subgroup of the device is 32 wide (its
 /// least and largest subgroup sizes 32) with ballots and shuffles in compute shaders,
-/// `DS_NATIVE_WAVESG=0` off. Set by `Gpu::new`, read by the runtime's compute specs.
+/// `DS_NATIVE_WAVESG=0` off. Where the device has other sizes too but compute stages are given 32
+/// (`stage_info`: AMD's 32 to 64), only with `DS_NATIVE_WAVESG=1`: not yet seen right on such a
+/// card. Set by `Gpu::new`, read by the runtime's compute specs.
 pub static WAVE_SG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `WAVE_SG`'s modules need their pipelines to ask for full subgroups: the device could split the
+/// 32 invocations of a wave otherwise (`compute_stage_info`). Not on devices of 32 lanes only.
+static WAVE_SG_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a wave runs as one subgroup, by the device's subgroup sizes (default, least, largest),
+/// whether compute stages are given 32 lanes and may ask for full subgroups, and
+/// `DS_NATIVE_WAVESG`: (on, full subgroups asked for).
+fn wave_sg_by(sizes: (u32, u32, u32), required_32: bool, full: bool, asked: Option<&str>) -> (bool, bool) {
+    if sizes == (32, 32, 32) {
+        return (asked != Some("0"), false);
+    }
+    let on = required_32 && full && asked == Some("1");
+    (on, on)
+}
 
 /// The device-local memory types, a bit each (`alloc`).
 static LOCAL_TYPES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1694,6 +1711,12 @@ pub fn stage_info(stage: vk::ShaderStageFlags, module: vk::ShaderModule) -> vk::
     s
 }
 
+/// `stage_info` for a compute module; `wave_sg`: one that runs each wave as one subgroup.
+pub fn compute_stage_info(module: vk::ShaderModule, wave_sg: bool) -> vk::PipelineShaderStageCreateInfo<'static> {
+    let s = stage_info(vk::ShaderStageFlags::COMPUTE, module);
+    if wave_sg && WAVE_SG_FULL.load(std::sync::atomic::Ordering::Relaxed) { s.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS) } else { s }
+}
+
 pub struct Buffer {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
@@ -2346,7 +2369,7 @@ impl Gpu {
         let subgroup_size = s11.subgroup_size;
         // (32-lane subgroups required of the stages that take a size, where they are not the
         // device's only ones: `stage_info`.)
-        let req32 = {
+        let (req32, full_subgroups) = {
             let mut f13s = vk::PhysicalDeviceVulkan13Features::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13s);
             unsafe { instance.get_physical_device_features2(pick, &mut f2) };
@@ -2356,17 +2379,21 @@ impl Gpu {
                 Some("1") => true,
                 _ => subgroup_size != 32 || s13.min_subgroup_size != 32 || s13.max_subgroup_size != 32,
             };
-            if can && wanted { s13.required_subgroup_size_stages } else { vk::ShaderStageFlags::empty() }
+            (if can && wanted { s13.required_subgroup_size_stages } else { vk::ShaderStageFlags::empty() }, f13s.compute_full_subgroups == vk::TRUE)
         };
         REQ32.store(req32.as_raw(), std::sync::atomic::Ordering::Relaxed);
         let subgroups_said = format!("subgroups of {subgroup_size} lanes by default ({} to {}), 32 required of {}", s13.min_subgroup_size, s13.max_subgroup_size, if req32.is_empty() { "no stage".to_string() } else { format!("{req32:?}") });
         let sg_ops = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT | vk::SubgroupFeatureFlags::SHUFFLE;
-        let wave_sg = subgroup_size == 32
-            && s13.min_subgroup_size == 32
-            && s13.max_subgroup_size == 32
+        let (wave_sg, wave_sg_full) = wave_sg_by(
+            (subgroup_size, s13.min_subgroup_size, s13.max_subgroup_size),
+            req32.contains(vk::ShaderStageFlags::COMPUTE),
+            full_subgroups,
+            std::env::var("DS_NATIVE_WAVESG").ok().as_deref(),
+        );
+        let wave_sg = wave_sg
             && s11.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
-            && s11.subgroup_supported_operations.contains(sg_ops)
-            && std::env::var("DS_NATIVE_WAVESG").ok().as_deref() != Some("0");
+            && s11.subgroup_supported_operations.contains(sg_ops);
+        WAVE_SG_FULL.store(wave_sg && wave_sg_full, std::sync::atomic::Ordering::Relaxed);
         WAVE_SG.store(wave_sg, std::sync::atomic::Ordering::Relaxed);
         let mut have11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -4214,6 +4241,19 @@ mod decl_tests {
         let v = super::merge_binds(vec![bind(7, null, 0), bind(5, null, 0), bind(6, null, 0), bind(9, null, 0), bind(10, a, 3), bind(11, a, 4), bind(12, a, 6), bind(13, b, 7)]);
         let got: Vec<(u64, u64, vk::DeviceMemory, u64)> = v.iter().map(|x| (x.resource_offset >> 16, x.size >> 16, x.memory, x.memory_offset >> 16)).collect();
         assert_eq!(got, vec![(5, 3, null, 0), (9, 1, null, 0), (10, 2, a, 3), (12, 1, a, 6), (13, 1, b, 7)]);
+    }
+
+    #[test]
+    fn a_wave_as_one_subgroup_where_32_lanes_are_sure() {
+        use super::wave_sg_by;
+        // (NVIDIA: 32 lanes only, on unless turned off.)
+        assert_eq!(wave_sg_by((32, 32, 32), false, true, None), (true, false));
+        assert_eq!(wave_sg_by((32, 32, 32), false, true, Some("0")), (false, false));
+        // (AMD: 32 to 64, only when asked for, with 32 lanes required and full subgroups.)
+        assert_eq!(wave_sg_by((64, 32, 64), true, true, None), (false, false));
+        assert_eq!(wave_sg_by((64, 32, 64), true, true, Some("1")), (true, true));
+        assert_eq!(wave_sg_by((64, 32, 64), false, true, Some("1")), (false, false));
+        assert_eq!(wave_sg_by((64, 32, 64), true, false, Some("1")), (false, false));
     }
 
     #[test]

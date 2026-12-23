@@ -571,7 +571,7 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
         // unique to the boot, `gpu::cold`.)
         let code = crate::gpu::cold_code(&out.spirv);
         let sm = vkr(unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }, "shader module")?;
-        let stage = crate::gpu::stage_info(vk::ShaderStageFlags::COMPUTE, sm);
+        let stage = crate::gpu::compute_stage_info(sm, out.wave_sg);
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let r = match &f.store {
             Some(s) => {
