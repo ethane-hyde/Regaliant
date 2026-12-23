@@ -5,7 +5,7 @@ name: windows
 
 on:
   push:
-    branches: [amd-tuning]
+    branches: [amd-tuning, amd-tuning-2]
   workflow_dispatch:
 
 concurrency:
@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
-      - run: cargo test --locked --target x86_64-pc-windows-msvc -p native --lib -- dcc wave_sg
+      - run: cargo test --locked --no-fail-fast --target x86_64-pc-windows-msvc -p native -p dsport
 
   build:
     runs-on: windows-latest

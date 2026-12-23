@@ -46,8 +46,8 @@ type Form = (u64, bool, [u32; 3], u32);
 /// id: with it no run found an earlier one's notes), so a run with others prepares again (its
 /// programs then mostly read from the translations and the store).
 fn switches() -> String {
-    // (The last four change no program: tried one after the other, they need no new preparation.)
-    const OWN: [&str; 8] = ["DS_HOSTED", "DS_DIAGNOSTICS_SET", "DS_IME_TEXT", "DS_RUN_IGNORE_PIDS", "DS_NATIVE_DCC", "DS_TRIM_EFFECTS", "DS_TRIM_DISTANCE", "DS_INDEX_CULLING"];
+    // (The last six change no program: tried one after the other, they need no new preparation.)
+    const OWN: [&str; 10] = ["DS_HOSTED", "DS_DIAGNOSTICS_SET", "DS_IME_TEXT", "DS_RUN_IGNORE_PIDS", "DS_NATIVE_DCC", "DS_TRIM_EFFECTS", "DS_TRIM_DISTANCE", "DS_INDEX_CULLING", "DS_JOB_NAP", "DS_JOB_PUSH_WAKE"];
     let mut v: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("DS_") && !k.starts_with("DS_NATIVE_PREPARE") && k != "DS_NATIVE_CACHE_DIR" && !OWN.contains(&k.as_str())).map(|(k, v)| format!("{k}={v}")).collect();
     v.sort();
     v.join(",")
