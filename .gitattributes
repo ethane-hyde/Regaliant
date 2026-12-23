@@ -1,0 +1,3 @@
+kit/*.ps1 -text
+kit/*.bat -text
+kit/*.txt -text

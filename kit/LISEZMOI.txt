@@ -1,0 +1,16 @@
+﻿Tests de Regaliant sur la RX 6700S
+
+1. Décompresse toute l'archive dans un dossier à toi, par exemple C:\Regaliant-tests.
+2. Branche le PC sur secteur et ferme Regaliant s'il est ouvert.
+3. Double-clique sur Tester.bat. Si Windows affiche un avertissement, choisis « Informations complémentaires » puis « Exécuter quand même ».
+4. Indique le dossier du jeu, puis choisis « Commencer les tests » et suis les consignes affichées.
+
+Pas encore de sauvegarde ? Choisis d'abord « Jouer » et avance jusqu'à un endroit où tu peux rester sans danger.
+
+Pendant chaque test : charge ta sauvegarde, place-toi au même endroit, attends une minute et appuie sur F9.
+Deux bips annoncent la fin de la mesure et le jeu se ferme tout seul.
+
+Tu peux arrêter entre deux tests : relance Tester.bat et choisis « Continuer les tests ».
+À la fin, envoie le fichier resultats.zip.
+
+Tout reste dans ce dossier. Pour désinstaller, efface-le ; tes sauvegardes des tests sont dans jeu\user\saves.

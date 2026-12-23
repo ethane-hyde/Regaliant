@@ -1,0 +1,84 @@
+# Réunit le programme officiel, les deux versions de test et le script dans un seul téléchargement,
+# après avoir essayé le script avec un faux programme puis avec le vrai.
+name: kit
+on:
+  push:
+    branches: [test-kit]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  kit:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: kit, path: src }
+      - uses: actions/download-artifact@v4
+        with: { name: regaliant-amd-tuning, path: v1, run-id: 51391436343, github-token: '${{ github.token }}' }
+      - uses: actions/download-artifact@v4
+        with: { name: regaliant-amd-tuning, path: v2, run-id: 51391436215, github-token: '${{ github.token }}' }
+      - name: Réunir
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest -UseBasicParsing https://github.com/SulphurS16/Regaliant/releases/download/v0.2.3/Regaliant-0.2.3.zip -OutFile o.zip
+          Expand-Archive o.zip o
+          $exe = Get-ChildItem o -Recurse -Filter regaliant.exe | Select-Object -First 1
+          New-Item -ItemType Directory kit, kit\script | Out-Null
+          Copy-Item -Recurse $exe.DirectoryName kit\jeu
+          Remove-Item kit\jeu\regaliant.exe
+          Move-Item v1, v2 kit
+          $h = 'CC9E691CDFC50449026C3FB9C7A83E11454B8861FE4D62A1138D2B455159CD36', '20044C6915DC47FED56C49957AEEF13C3E35104B5C486CD6620FF36FB20941EF'
+          foreach ($i in 0, 1) { if ((Get-FileHash "kit\v$($i + 1)\regaliant.exe").Hash -ne $h[$i]) { throw "v$($i + 1) : mauvais fichier" } }
+          Copy-Item src\kit\tester.ps1 kit\script
+          Copy-Item src\kit\Tester.bat, src\kit\LISEZMOI.txt kit
+          Get-ChildItem kit -Recurse -File | ForEach-Object { '{0,12} {1}' -f $_.Length, $_.FullName.Substring("$pwd\kit\".Length) }
+      - name: Essai avec un faux programme
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Un chemin avec espace et accent, comme chez un joueur.
+          $e = "$pwd\essai été"
+          New-Item -ItemType Directory $e, "$e\jeu", "$e\script", "$e\v1", "$e\v2", "$pwd\faux jeu" | Out-Null
+          Add-Type -TypeDefinition ([IO.File]::ReadAllText("$pwd\src\kit\faux.cs")) -OutputAssembly "$e\v1\regaliant.exe" -OutputType ConsoleApplication
+          Copy-Item "$e\v1\regaliant.exe" "$e\v2"
+          Copy-Item kit\script\tester.ps1 "$e\script"
+          $lancer = { powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "$e\script\tester.ps1" -Auto -Jeu "$pwd\faux jeu" -Duree 2 -Calme 1; if ($LASTEXITCODE) { throw "le script a fini par $LASTEXITCODE" } }
+          & $lancer
+          Get-Content -Encoding UTF8 "$e\resultats\resultats.md"
+          Get-Content "$e\jeu\appels.txt"
+          Get-Content -Encoding UTF8 "$e\jeu\user\diagnostics.txt"
+          $s = [IO.File]::ReadAllText("$e\resultats\etat.json") | ConvertFrom-Json
+          $par = @{}; $s.resultats | ForEach-Object { $par[$_.id] = $_ }
+          function Verifier($quoi, $vrai) { if (-not $vrai) { throw "FAUX : $quoi" }; "ok : $quoi" }
+          Verifier 'dix tests' ($par.Count -eq 10)
+          Verifier 'échelle passée à 100 % (GPU à 80 %)' ($s.echelle -eq 6 -and $par['0'].fps -eq 40 -and $par['0'].gpu -eq 98)
+          Verifier 'base = test 1' ($par['2'].lignes.Count -eq 4)
+          Verifier 'plantage noté' (-not $par['4'].fps -and $par['4'].code -eq 5)
+          Verifier 'seule la compression est gardée' ((($par['M'].lignes) -join ' ') -eq 'DS_NATIVE_PORTABLE=0 DS_NATIVE_MAX_RECONV=1 DS_NATIVE_NAN_PRESERVE=1 DS_NATIVE_DCC=1')
+          Verifier 'mesure en marchant' ($par['M'].marche -gt 0 -and $par['8'].lignes.Count -eq 6)
+          Verifier '1% low, saccades, mémoire' ($par['0'].bas1 -eq 32 -and $par['0'].saccades -eq 1 -and $par['0'].vram -eq 5.2)
+          $prep = @(Get-Content "$e\jeu\appels.txt" | Where-Object { $_ -like '--native-prepare*' }).Count
+          Verifier "cinq préparations ($prep)" ($prep -eq 5)
+          Expand-Archive "$e\resultats.zip" z
+          Verifier 'archive sans le chemin du jeu' ((Test-Path z\resultats.md) -and (Test-Path z\journaux) -and -not (Test-Path z\etat.json))
+          # Reprise : on enlève un résultat, seul ce test est refait.
+          $avant = @(Get-Content "$e\jeu\appels.txt").Count
+          $s.resultats = @($s.resultats | Where-Object { $_.id -ne '3' })
+          [IO.File]::WriteAllText("$e\resultats\etat.json", ($s | ConvertTo-Json -Depth 6))
+          & $lancer
+          $apres = @(Get-Content "$e\jeu\appels.txt")
+          Verifier 'reprise' (@($apres | Select-Object -Skip $avant | Where-Object { $_ -like '--control*' }).Count -eq 1)
+      - name: Essai avec le vrai programme, sans jeu
+        shell: powershell
+        run: |
+          Copy-Item -Recurse kit vrai
+          powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File vrai\script\tester.ps1 -Auto -Jeu "$pwd\faux jeu" -Duree 2 -Calme 1
+          "code du script : $LASTEXITCODE"
+          Get-ChildItem vrai\jeu\user, vrai\resultats -Recurse -File | ForEach-Object { $_.FullName }
+          Get-ChildItem vrai\jeu\user\logs -Recurse -Filter *.log | ForEach-Object { Get-Content $_.FullName -TotalCount 60 }
+          if (Test-Path "$env:APPDATA\Regaliant") { throw 'des fichiers hors du dossier du kit' }
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with: { name: Regaliant-tests-RX6700S, path: kit, retention-days: 90 }
