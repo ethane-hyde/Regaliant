@@ -1907,12 +1907,15 @@ impl Reg {
             ex.retire_image(n, Vec::new());
             return Err(e);
         }
+        // (The other keys its memory goes by: a program's stores are noted by them after this.)
+        let aliases: Vec<ImageKey> = self.alias.iter().filter(|(_, v)| *v == key).map(|(a, _)| *a).collect();
         self.no_linger = true;
         self.retire_one(ex, *key, "a view of another format");
         self.no_linger = false;
         self.opened += 1;
         self.images.insert(*key, Img { n, synced, last, first });
         self.at_base.entry(key.base).or_default().push(*key);
+        self.alias.extend(aliases.into_iter().map(|a| (a, *key)));
         self.layout_gen += 1;
         if used {
             self.used.insert(*key);

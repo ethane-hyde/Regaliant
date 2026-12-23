@@ -28,7 +28,7 @@ struct Fix {
     kind: &'static str,
     why: &'static str,
     /// Applied only when one of these environment variables (`|`-separated) is set
-    /// (diagnosis); `!NAME`: only when NAME is not set.
+    /// (diagnosis); `!NAME`: only when NAME is not set; `NAME=value`: with that value alone.
     only_with: Option<&'static str>,
 }
 
@@ -742,7 +742,7 @@ const FIXES: &[Fix] = &[
         change: Change::Insert { at: 9, code: spot_full_code },
         kind: "performance, DS_TRIM_DISTANCE",
         why: "the spot lights' shadows end at a larger size on screen",
-        only_with: Some("DS_TRIM_DISTANCE"),
+        only_with: Some("DS_TRIM_DISTANCE=1"),
     },
     Fix {
         name: "spot shadow thresholds (type 4, none)",
@@ -751,7 +751,7 @@ const FIXES: &[Fix] = &[
         change: Change::Insert { at: 9, code: spot_none_code },
         kind: "performance, DS_TRIM_DISTANCE",
         why: "the spot lights' shadows end at a larger size on screen",
-        only_with: Some("DS_TRIM_DISTANCE"),
+        only_with: Some("DS_TRIM_DISTANCE=1"),
     },
     Fix {
         name: "spot shadow thresholds (others, full)",
@@ -760,7 +760,7 @@ const FIXES: &[Fix] = &[
         change: Change::Insert { at: 9, code: spot_full_code },
         kind: "performance, DS_TRIM_DISTANCE",
         why: "the spot lights' shadows end at a larger size on screen",
-        only_with: Some("DS_TRIM_DISTANCE"),
+        only_with: Some("DS_TRIM_DISTANCE=1"),
     },
     Fix {
         name: "spot shadow thresholds (others, none)",
@@ -769,7 +769,7 @@ const FIXES: &[Fix] = &[
         change: Change::Insert { at: 9, code: spot_none_code },
         kind: "performance, DS_TRIM_DISTANCE",
         why: "the spot lights' shadows end at a larger size on screen",
-        only_with: Some("DS_TRIM_DISTANCE"),
+        only_with: Some("DS_TRIM_DISTANCE=1"),
     },
 ];
 
@@ -845,7 +845,8 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     for (i, f) in FIXES.iter().enumerate() {
         let unmet = |n: &str| match n.strip_prefix('!') {
             Some(x) => std::env::var_os(x).is_some(),
-            None => std::env::var_os(n).is_none(),
+            // (`NAME=value`: with that value alone.)
+            None => n.split_once('=').map_or_else(|| std::env::var_os(n).is_none(), |(n, v)| std::env::var(n).ok().as_deref() != Some(v)),
         };
         if f.only_with.is_some_and(|v| v.split('|').all(unmet)) {
             continue;
