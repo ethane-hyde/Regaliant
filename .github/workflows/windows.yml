@@ -1,0 +1,46 @@
+# Builds regaliant.exe for Windows as scripts/package.ps1 does (the dist profile, a static C
+# runtime, the runner's paths remapped) and keeps it as an artifact: the program alone, to put
+# in place of the one in an installed Regaliant of the same version.
+name: windows
+
+on:
+  push:
+    branches: [amd-tuning]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - run: cargo test --locked --target x86_64-pc-windows-msvc -p native --lib -- dcc wave_sg
+
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - name: Build
+        shell: pwsh
+        run: |
+          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          $flags = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$pwd=ds", "--remap-path-prefix=$cargo=cargo", "--remap-path-prefix=$($env:USERPROFILE)=home")
+          $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+          cargo build --profile dist --locked --target x86_64-pc-windows-msvc -p dsport
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\dist\dsport.exe out\regaliant.exe
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.txt out
+          "Built from https://github.com/$($env:GITHUB_REPOSITORY)/tree/$($env:GITHUB_SHA) (GPL-3.0-or-later; not an official Regaliant release)" | Set-Content out\SOURCE.txt
+          Get-FileHash out\regaliant.exe -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regaliant-amd-tuning
+          path: out
+          if-no-files-found: error
