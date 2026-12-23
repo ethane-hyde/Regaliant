@@ -448,6 +448,10 @@ pub struct Reg {
     /// Changes to the images, their aliases and bases, their sharing and the depth feeds' state
     /// (`feed_depth`'s gate).
     layout_gen: u64,
+    /// The images `take_format` made again: attachment views taken before are stale once it moves.
+    pub opened: u64,
+    /// `retire_one` leaves no index on the image given up (`take_format`, the GPU idle).
+    no_linger: bool,
     /// `feed_depth`'s last full answer: the key asked, and `stores`, `layout_gen` and `now` then.
     feed_seen: Option<(ImageKey, u64, u64, u64)>,
     /// Indices whose view was left null for memory not readable when made: not kept in `made`.
@@ -1872,7 +1876,9 @@ impl Reg {
 
     /// Before a view of `fmt` of the image `key`: one made with a list of formats without it
     /// (`DS_NATIVE_DCC=1`, `NImage::takes`) made again without a list, its content copied and its
-    /// views and attachments made again at their next use, as are later images of its description.
+    /// attachments made again at their next use, as are later images of its description. Its heap
+    /// indices are given the new image's views here, the GPU idle: left to `Linger`, or to their
+    /// next use, work through them would go on in the old image after the copy, its writes lost.
     pub fn take_format(&mut self, ex: &mut Exec, key: &ImageKey, fmt: vk::Format) -> Result<(), String> {
         let Some(img) = self.images.get(key).filter(|i| !i.n.takes(fmt)) else { return Ok(()) };
         let (d, synced, last, first) = (img.n.desc, img.synced, img.last, img.first);
@@ -1892,7 +1898,19 @@ impl Reg {
         let used = self.used.contains(key);
         let carried = self.carried.contains(key);
         let (written_at, zeroed, flips, seq) = (self.written_at.get(key).copied(), self.zeroed_unread.get(key).copied(), self.write_flips.get(key).copied(), self.seqs.get(key).copied());
+        let users: Vec<(u32, bool)> = self
+            .view_users
+            .get(key)
+            .map(|v| v.iter().map(|e| (e.0, e.1)).filter(|&(i, st)| self.idx_owner[st as usize].get(i as usize) == Some(&Some(*key))).collect())
+            .unwrap_or_default();
+        if let Err(e) = ex.wait_idle() {
+            ex.retire_image(n, Vec::new());
+            return Err(e);
+        }
+        self.no_linger = true;
         self.retire_one(ex, *key, "a view of another format");
+        self.no_linger = false;
+        self.opened += 1;
         self.images.insert(*key, Img { n, synced, last, first });
         self.at_base.entry(key.base).or_default().push(*key);
         self.layout_gen += 1;
@@ -1918,7 +1936,25 @@ impl Reg {
         if texture {
             self.tex_new(ex, key);
         }
-        Ok(())
+        // (Written to the heap at once, in a round of `Linger` too: no work is left that reads it.)
+        let (defer, handle, prev) = (self.defer_writes.take(), self.cur_handle, self.prev_use);
+        for (i, st) in users {
+            let k = (i, st as u32);
+            if self.made.is_ok(i, k.1) || self.made.get(&k).is_some() {
+                continue;
+            }
+            self.prev_use = 0;
+            let r = self.make_view(ex, i, st);
+            if !self.unreadable_view.remove(&k) {
+                self.made.insert(k, r);
+            }
+        }
+        (self.defer_writes, self.cur_handle, self.prev_use) = (defer, handle, prev);
+        if self.images.contains_key(key) {
+            Ok(())
+        } else {
+            Err("an image made again was replaced as its views were".to_string())
+        }
     }
 
     /// An image of `key` (`d`) over main's memory of it (`Images::share_source`), main's
@@ -2592,7 +2628,7 @@ impl Reg {
             if self.linger_drop(i, st) {
                 continue;
             }
-            busy |= linger_on() && self.idx_flip[st as usize].get(i as usize).is_some_and(|&f| f > 0 && f >= from);
+            busy |= !self.no_linger && linger_on() && self.idx_flip[st as usize].get(i as usize).is_some_and(|&f| f > 0 && f >= from);
         }
         let mut views = Vec::new();
         let mut slots = Vec::new();
