@@ -1901,7 +1901,7 @@ impl Reg {
         let users: Vec<(u32, bool)> = self
             .view_users
             .get(key)
-            .map(|v| v.iter().map(|e| (e.0, e.1)).filter(|&(i, st)| self.idx_owner[st as usize].get(i as usize) == Some(&Some(*key))).collect())
+            .map(|v| v.iter().map(|e| (e.0, e.1)).filter(|&(i, st)| self.idx_owner[st as usize].get(i as usize) == Some(&Some(*key)) && self.made.is_ok(i, st as u32)).collect())
             .unwrap_or_default();
         if let Err(e) = ex.wait_idle() {
             ex.retire_image(n, Vec::new());
@@ -2747,6 +2747,7 @@ impl Reg {
                 None => {
                     let slots = self.lingering[k].slots.clone();
                     let (mut writes, mut owners) = (Vec::new(), Vec::new());
+                    let opened = self.opened;
                     for (i, st) in slots {
                         self.made.remove(&(i, st as u32));
                         self.defer_writes = Some(Vec::new());
@@ -2763,6 +2764,19 @@ impl Reg {
                             // (A dummy or no view: its own write went to the heap, made now.)
                             _ => {}
                         }
+                    }
+                    // (An image made again as these views were, `take_format`: its indices' writes
+                    // here are of its old views, destroyed; the heap holds the new already.)
+                    if self.opened != opened {
+                        owners.retain(|&(i, st, o, n): &(u32, bool, ImageKey, u32)| {
+                            let now = self.images.get(&o).map(|x| vk::Handle::as_raw(x.n.image));
+                            let held = now.is_some() && self.slot_img[st as usize].get(i as usize).copied() == now;
+                            if held {
+                                let binding = if st { HEAP_STORAGE } else { HEAP_SAMPLED };
+                                writes.retain(|w: &(u32, u32, vk::ImageView)| !(w.0 == binding && w.1 >= i && w.1 < i + n));
+                            }
+                            !held
+                        });
                     }
                     let l = &mut self.lingering[k];
                     l.writes = writes;
