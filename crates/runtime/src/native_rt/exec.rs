@@ -8747,8 +8747,8 @@ fn join_images() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_JOIN_IMAGES").ok().as_deref() != Some("0"))
 }
 
-/// A draw's colour and depth targets and their attachment views (`Run::last_tgt`).
-type LastTargets = ([Option<super::draws::Surface>; 8], Option<(super::draws::Surface, bool)>, [Option<ash::vk::ImageView>; 8], Option<(ash::vk::ImageView, bool)>);
+/// A draw's colour and depth targets, their attachment views and `Reg::opened` then (`Run::last_tgt`).
+type LastTargets = ([Option<super::draws::Surface>; 8], Option<(super::draws::Surface, bool)>, [Option<ash::vk::ImageView>; 8], Option<(ash::vk::ImageView, bool)>, u64);
 
 /// A graphics pipeline key's parts (`Run::draw`): the stages' image classes, the programs, the
 /// baked state, the pixel stage's state, the vertex stage's wave size and its start instance SGPR,
@@ -23546,8 +23546,11 @@ impl Lister {
                 }
                 // (A long list goes by the texel scatter, through a view of the raw format.)
                 if n > FILL_COPY_TEXELS {
-                    if let Some(raw) = ::native::exec::Exec::raw_format(unit) {
-                        self.img.take_format(&mut self.ex, &k, raw)?;
+                    let raw = ::native::exec::Exec::raw_format(unit).filter(|_| self.img.images.get(&k).is_some_and(|i| ::native::exec::Exec::can_scatter(&i.n, unit)));
+                    if let Some(Err(e)) = raw.map(|raw| self.img.take_format(&mut self.ex, &k, raw)) {
+                        self.stats.fill_uneven += 1;
+                        fill_skip_log(&k, &c, &e);
+                        continue;
                     }
                 }
                 let Some(img) = self.img.images.get(&k) else { continue };
@@ -25840,23 +25843,30 @@ impl Lister {
         // (A draw right after another with the same targets takes their views: looked up for every
         // draw they were ~3.2 ms of a heavy flip, run -033612. The depth target's feed is asked
         // every time: it follows what other work wrote.)
-        let same = self.prev_draw && self.last_tgt.as_ref().is_some_and(|c| c.0 == p.colors && c.1 == p.depth);
+        let same = self.prev_draw && self.last_tgt.as_ref().is_some_and(|c| c.0 == p.colors && c.1 == p.depth && c.4 == self.img.opened);
         let (colors, depth) = if same {
             let c = self.last_tgt.as_ref().unwrap();
             (c.2, c.3)
         } else {
             self.img.frame_draw_ps = prec.as_ref().map_or(0, |x| x.1);
             let mut colors = [None; 8];
-            for (n, c) in p.colors.iter().enumerate() {
-                if let Some(s) = c {
-                    colors[n] = Some(self.img.target_view(&mut self.ex, s).map_err(|e| format!("colour target {n}: {e}"))?);
+            loop {
+                let opened = self.img.opened;
+                for (n, c) in p.colors.iter().enumerate() {
+                    if let Some(s) = c {
+                        colors[n] = Some(self.img.target_view(&mut self.ex, s).map_err(|e| format!("colour target {n}: {e}"))?);
+                    }
+                }
+                // (An image made again for a later target's format: the views before it anew.)
+                if self.img.opened == opened {
+                    break;
                 }
             }
             let depth = match &p.depth {
                 Some((s, st)) => Some((self.img.target_view(&mut self.ex, s).map_err(|e| format!("depth target: {e}"))?, *st)),
                 None => None,
             };
-            self.last_tgt = Some((p.colors, p.depth, colors, depth));
+            self.last_tgt = Some((p.colors, p.depth, colors, depth, self.img.opened));
             (colors, depth)
         };
         if let Some((s, _)) = &p.depth {

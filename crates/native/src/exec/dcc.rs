@@ -19,7 +19,9 @@ const MIN_TEXELS: u64 = 128 * 128;
 
 pub fn dcc_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_DCC").ok().as_deref() == Some("1"))
+    // (Not with `DS_NATIVE_LANES=1`: an image made again is copied on one lane alone.)
+    let is1 = |n: &str| std::env::var(n).ok().as_deref() == Some("1");
+    *ON.get_or_init(|| is1("DS_NATIVE_DCC") && !is1("DS_NATIVE_LANES"))
 }
 
 /// The formats views of an image of `f` may take with the image still compressed: those of its
