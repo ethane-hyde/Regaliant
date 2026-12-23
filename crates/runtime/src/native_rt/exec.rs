@@ -23544,6 +23544,12 @@ impl Lister {
                     fill_skip_log(&k, &c, &why);
                     continue;
                 }
+                // (A long list goes by the texel scatter, through a view of the raw format.)
+                if n > FILL_COPY_TEXELS {
+                    if let Some(raw) = ::native::exec::Exec::raw_format(unit) {
+                        self.img.take_format(&mut self.ex, &k, raw)?;
+                    }
+                }
                 let Some(img) = self.img.images.get(&k) else { continue };
                 let img_n = &img.n;
                 // (An image the texel scatter cannot write (depth, no storage) takes copy regions,

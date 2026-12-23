@@ -20,6 +20,7 @@ pub mod saves;
 pub mod wide;
 pub mod prompts;
 pub mod store;
+mod trims;
 pub mod value;
 
 use parking_lot::Mutex;
@@ -443,6 +444,7 @@ pub fn apply() {
     // `DS_COUNT_STOP=1`: the title's own.)
     convar::want("cullZeroIndexIndirectCalls", (std::env::var("DS_COUNT_STOP").ok().as_deref() != Some("1")).then_some(0));
     convar::want("r_bloomEnable", (get("Bloom") == Some(0)).then_some(0));
+    trims::apply();
     let vignette_off = get("Vignette") == Some(0);
     convar::want("r_vignetteOverrideEnable", vignette_off.then_some(1));
     convar::want("r_vignetteScale", vignette_off.then(|| convar::float(0.0)));

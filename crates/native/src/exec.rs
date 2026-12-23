@@ -19,6 +19,7 @@ mod gfx;
 mod guard;
 mod share;
 mod images;
+mod dcc;
 mod defer;
 // (Translated modules kept on disk across runs and builds, NATIVE-DESIGN.md 8.1.)
 pub mod trcache;
@@ -50,6 +51,7 @@ pub fn submitted_at(value: u64) -> Option<u64> {
 }
 pub use share::{share_usage, FgxCopy, SlotHandle, SHARE_SLOTS};
 pub use defer::Hook;
+pub use dcc::{dcc_formats, dcc_on, open as dcc_open};
 pub use gfx::{build_gfx, gpl_in_play, shared_sets_on, BuiltGfx, RECT_PAD, DrawArgs, DynState, GfxDesc, GfxLibs, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
 pub use images::{block_of, set_tex_auto, set_tex_detail, tex_detail_automatic, tex_less, views_ahead, views_ahead_on, ImageArena, ImageDesc, NImage, Paged, SLAB_BYTES, TEX_AUTO_BELOW_MIB, TOP_ALONE_VIEWS};
 use ash::vk;
@@ -3284,7 +3286,7 @@ impl Exec {
             return;
         }
         let desc = ImageDesc { format: vk::Format::UNDEFINED, width: 0, height: 0, layers: 0, levels: 0, ty3d: false, cube: false };
-        let none = NImage { image: vk::Image::null(), desc, aspect: vk::ImageAspectFlags::empty(), storage: false, bytes: 0, mem: vk::DeviceMemory::null(), shared: false, pin: None, slab: None, sparse: None };
+        let none = NImage { image: vk::Image::null(), desc, aspect: vk::ImageAspectFlags::empty(), storage: false, bytes: 0, mem: vk::DeviceMemory::null(), shared: false, pin: None, slab: None, sparse: None, listed: None };
         self.retire_pending.push((none, views));
     }
 

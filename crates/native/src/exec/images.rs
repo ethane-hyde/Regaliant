@@ -50,6 +50,8 @@ pub struct NImage {
     pub slab: Option<(u32, u64, u64)>,
     /// A sparse texture's parts and memory (`Exec::make_texture`): None for a whole image.
     pub sparse: Option<Box<std::sync::Mutex<Sparse>>>,
+    /// The formats its views may take (`super::dcc`): None for any of its size.
+    pub listed: Option<&'static [vk::Format]>,
 }
 
 /// A sparse texture (`Exec::make_texture`): video memory only for the parts (a level of a layer)
@@ -80,6 +82,11 @@ pub struct Sparse {
 }
 
 impl NImage {
+    /// Whether a view of `f` is valid (`super::dcc`).
+    pub fn takes(&self, f: vk::Format) -> bool {
+        self.listed.is_none_or(|l| l.contains(&f))
+    }
+
     /// Its video memory now: a sparse texture's bound bytes, else its own.
     pub fn held_bytes(&self) -> u64 {
         self.sparse.as_ref().map_or(self.bytes, |m| m.lock().unwrap_or_else(|e| e.into_inner()).held)
@@ -803,6 +810,8 @@ pub struct ImageArena {
     /// The texture made next is held without its top level where it can be (`make_texture`'s
     /// `less`), and the textures so held so far and the bytes their top levels would take.
     top_left_next: bool,
+    /// The next image made is one the GPU writes: made with its views' formats (`super::dcc`).
+    list_next: bool,
     pub top_left_made: u64,
     pub top_left_bytes: u64,
     /// No slab made ahead (`set_ahead`), and the spares freed unused so far.
@@ -1193,6 +1202,15 @@ impl Exec {
         self.make_image_as(d, false)
     }
 
+    /// `make_image` for an image the GPU writes: with `DS_NATIVE_DCC=1` made with the list of the
+    /// formats its views take (`super::dcc`), which the caller keeps to (`NImage::takes`).
+    pub fn make_target(&mut self, d: &ImageDesc) -> Result<NImage, String> {
+        self.images.list_next = true;
+        let r = self.make_image_as(d, false);
+        self.images.list_next = false;
+        r
+    }
+
     fn make_image_as(&mut self, d: &ImageDesc, sparse: bool) -> Result<NImage, String> {
         let chain = chain_levels(d);
         if d.levels > chain {
@@ -1289,6 +1307,9 @@ impl Exec {
             self.stats.sparse_ns[3] = self.stats.sparse_ns[3].max(tc.elapsed().as_nanos() as u64);
             return r;
         }
+        let listed = if self.images.list_next && !depth && !block { super::dcc::list_for(d) } else { None };
+        let mut formats = vk::ImageFormatListCreateInfo::default().view_formats(listed.unwrap_or_default());
+        let ci = if listed.is_some() { ci.push_next(&mut formats) } else { ci };
         let image = vkr(unsafe { self.gpu.device.create_image(&ci, None) }, "image")?;
         let mut alone = vk::MemoryDedicatedRequirements::default();
         let mut req2 = vk::MemoryRequirements2::default().push_next(&mut alone);
@@ -1354,7 +1375,7 @@ impl Exec {
             crate::addrbook::name_of(mem, || crate::addrbook::Name::OwnMemory { image: image.as_raw(), bytes: req.size });
         }
         let aspect = self.made_general(image, d, depth, block)?;
-        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem, shared: false, pin: None, slab, sparse: None })
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem, shared: false, pin: None, slab, sparse: None, listed })
     }
 
     /// A new image into GENERAL before any use (the barrier recorded in the next work), then
@@ -1450,7 +1471,7 @@ impl Exec {
         self.images.bytes += sp.held;
         crate::addrbook::name_of(image, || crate::addrbook::Name::Image { format: d.format, w: d.width, h: d.height, layers: d.layers, levels: d.levels, bytes: req.size, slab: sp.ranges.first().map(|&(i, at, _)| (i, at)) });
         let aspect = self.made_general(image, d, depth, block_of(d.format).is_some())?;
-        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: false, pin: None, slab: None, sparse: Some(Box::new(std::sync::Mutex::new(sp))) })
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: false, pin: None, slab: None, sparse: Some(Box::new(std::sync::Mutex::new(sp))), listed: None })
     }
 
     /// Binds the parts (level, layer) of a sparse `img` not bound yet (those of its mip tail are),
@@ -1667,7 +1688,7 @@ impl Exec {
         self.images.shared += 1;
         self.images.shared_bytes += req.size;
         let aspect = if is_depth(d.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: true, pin: None, slab: None, sparse: None })
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: true, pin: None, slab: None, sparse: None, listed: None })
     }
 
     /// An image and views of it no longer used: destroyed (its own memory freed) once the GPU has
@@ -1982,6 +2003,18 @@ impl Exec {
         matches!(unit, 1 | 2 | 4 | 8 | 16) && img.storage && !img.desc.ty3d && img.aspect == vk::ImageAspectFlags::COLOR && block_of(img.desc.format).is_none()
     }
 
+    /// The unsigned format of a texel of `unit` bytes the texel scatter writes through.
+    pub fn raw_format(unit: usize) -> Option<vk::Format> {
+        Some(match unit {
+            1 => vk::Format::R8_UINT,
+            2 => vk::Format::R16_UINT,
+            4 => vk::Format::R32_UINT,
+            8 => vk::Format::R32G32_UINT,
+            16 => vk::Format::R32G32B32A32_UINT,
+            _ => return None,
+        })
+    }
+
     /// `bytes` written into every texel of `texels` ((level, layer, x, y)) of `img` by the texel
     /// scatter (`rdna::kernels::texel_scatter`): one dispatch for up to ~4 million texels, through
     /// a storage view of the raw unsigned format of the texel's size. Ok(false) when it cannot
@@ -1991,15 +2024,12 @@ impl Exec {
         if !Self::can_scatter(img, bytes.len()) {
             return Ok(false);
         }
-        let raw = match bytes.len() {
-            1 => vk::Format::R8_UINT,
-            2 => vk::Format::R16_UINT,
-            4 => vk::Format::R32_UINT,
-            8 => vk::Format::R32G32_UINT,
-            16 => vk::Format::R32G32B32A32_UINT,
-            _ => return Ok(false),
-        };
+        let Some(raw) = Self::raw_format(bytes.len()) else { return Ok(false) };
         if !img.storage || img.desc.ty3d || img.aspect != vk::ImageAspectFlags::COLOR || block_of(img.desc.format).is_some() || texels.iter().any(|t| t.2 > 0xffff || t.3 > 0xffff) {
+            return Ok(false);
+        }
+        // (No raw view of an image made with its formats' list, `super::dcc`: the copies.)
+        if !img.takes(raw) {
             return Ok(false);
         }
         if texels.is_empty() {
@@ -2260,6 +2290,25 @@ impl Exec {
                 let (w, h) = ((src.desc.width >> k).max(1), (src.desc.height >> k).max(1));
                 let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: k, base_array_layer: 0, layer_count: layers.max(1) };
                 vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            })
+            .collect();
+        unsafe { self.rc.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &regions) };
+        self.need_full();
+        self.stats.copies += 1;
+        Ok(())
+    }
+
+    /// Every level and layer (or slice) of `src` copied into `dst`, a colour image of the same
+    /// description.
+    pub fn copy_whole(&mut self, src: &NImage, dst: &NImage) -> Result<(), String> {
+        self.need_full();
+        let cb = self.cb()?;
+        let d = src.desc;
+        let regions: Vec<vk::ImageCopy> = (0..d.levels.max(1))
+            .map(|k| {
+                let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: k, base_array_layer: 0, layer_count: if d.ty3d { 1 } else { d.layers.max(1) } };
+                let extent = vk::Extent3D { width: (d.width >> k).max(1), height: (d.height >> k).max(1), depth: if d.ty3d { (d.layers >> k).max(1) } else { 1 } };
+                vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(extent)
             })
             .collect();
         unsafe { self.rc.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &regions) };

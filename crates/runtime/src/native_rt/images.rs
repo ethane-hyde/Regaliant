@@ -1214,6 +1214,11 @@ fn storage_format(f: vk::Format) -> vk::Format {
     }
 }
 
+/// The format of a view of a T# of format `f` read as `class`.
+fn view_format(f: vk::Format, storage: bool, class: NumClass) -> vk::Format {
+    class_format(if storage { storage_format(f) } else { f }, class)
+}
+
 /// New images filled from main's cache at once (`DS_NATIVE_EXEC_FIRST_FILL=1`);
 /// else at the next held sync (a fill outside a hold holds main's image
 /// cache and queue while main renders: the game crawled with draws on).
@@ -1828,7 +1833,73 @@ impl Reg {
             && self.page_for(key).is_none();
         let less = can && ::native::exec::tex_less() && ex.gpu.min_lod && block_format(key.format) && key.width >= 512 && key.height >= 512 && key.levels >= 2;
         let sparse = can && self.tex_raw(key).and_then(|r| super::tex::Plan::of(key, &Tsharp::decode(&r)).ok()).is_some_and(|p| less || !super::tex::whole_mapped(key.base, &p));
+        // (`DS_NATIVE_DCC=1`: one the GPU writes made with its views' formats, which lets AMD's
+        // driver compress it, unless a T# registered over its memory already names another.)
+        if !sparse && ::native::exec::dcc_on() && self.for_gpu(key) {
+            return if self.reads_within(key) { ex.make_target(d) } else { ex.make_image(d) };
+        }
         ex.make_texture(d, sparse, less)
+    }
+
+    /// Whether every T# registered over `key`'s memory, of its size, takes views of formats an
+    /// image of its format keeps compressed (`::native::exec::dcc_formats`).
+    fn reads_within(&self, key: &ImageKey) -> bool {
+        let Some(list) = ::native::exec::dcc_formats(key.format) else { return false };
+        self.ts_at(key.base).all(|(st, (raw, view))| {
+            let Some(k) = Images::key_of(&Tsharp::decode(raw)) else { return true };
+            k.width != key.width || k.height != key.height || !same_class(k.format, key.format) || list.contains(&view_format(k.format, st, view.class))
+        })
+    }
+
+    /// Before a view of `fmt` of the image `key`: one made with a list of formats without it
+    /// (`DS_NATIVE_DCC=1`, `NImage::takes`) made again without a list, its content copied and its
+    /// views and attachments made again at their next use, as are later images of its description.
+    pub fn take_format(&mut self, ex: &mut Exec, key: &ImageKey, fmt: vk::Format) -> Result<(), String> {
+        let Some(img) = self.images.get(key).filter(|i| !i.n.takes(fmt)) else { return Ok(()) };
+        let (d, synced, last, first) = (img.n.desc, img.synced, img.last, img.first);
+        ::native::exec::dcc_open(&d);
+        let n = ex.make_image(&d)?;
+        if let Err(e) = ex.copy_whole(&self.images[key].n, &n) {
+            ex.retire_image(n, Vec::new());
+            return Err(e);
+        }
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if said <= 40 || said.is_power_of_two() {
+            crate::info!("native exec: {:#x} {}x{}x{} {:?} made again without its formats' list for a view of {fmt:?} at flip {} ({said} so far)", key.base, key.width, key.height, key.layers, key.format, self.title_flip);
+        }
+        // (The same memory's image still: what is known of its content stays, `retire_one` drops it.)
+        let texture = self.ntex.contains_key(key);
+        let used = self.used.contains(key);
+        let carried = self.carried.contains(key);
+        let (written_at, zeroed, flips, seq) = (self.written_at.get(key).copied(), self.zeroed_unread.get(key).copied(), self.write_flips.get(key).copied(), self.seqs.get(key).copied());
+        self.retire_one(ex, *key, "a view of another format");
+        self.images.insert(*key, Img { n, synced, last, first });
+        self.at_base.entry(key.base).or_default().push(*key);
+        self.layout_gen += 1;
+        if used {
+            self.used.insert(*key);
+        }
+        if carried {
+            self.carried.insert(*key);
+        }
+        if let Some(v) = written_at {
+            self.written_at.insert(*key, v);
+        }
+        if let Some(v) = zeroed {
+            self.zeroed_unread.insert(*key, v);
+        }
+        if let Some(v) = flips {
+            self.write_flips.insert(*key, v);
+        }
+        if let Some(v) = seq {
+            self.seqs.insert(*key, v);
+        }
+        // (One filled from guest memory: read and watched again.)
+        if texture {
+            self.tex_new(ex, key);
+        }
+        Ok(())
     }
 
     /// An image of `key` (`d`) over main's memory of it (`Images::share_source`), main's
@@ -3008,8 +3079,8 @@ impl Reg {
         };
         self.used.insert(key);
         let img_storage = self.images[&key].n.storage;
-        let fmt0 = if storage { storage_format(tformat) } else { tformat };
-        let fmt = if depth_key.is_some() { key.format } else { class_format(fmt0, view.class) };
+        let fmt = if depth_key.is_some() { key.format } else { view_format(tformat, storage, view.class) };
+        self.take_format(ex, &key, fmt)?;
         // The view type the shader's variable has, with the T#'s layers.
         let (vt, base_layer, layers) = match view.dim {
             ImageDim::D3 => (vk::ImageViewType::TYPE_3D, 0, 1),
@@ -5645,6 +5716,7 @@ impl Reg {
         let k = self.target_image(ex, &s.key);
         self.for_write = false;
         let k = self.writable(ex, &k?)?;
+        self.take_format(ex, &k, s.key.format)?;
         self.unfilled.remove(&k);
         self.drawn.insert(k);
         self.last_drawn.insert(k, self.now);
