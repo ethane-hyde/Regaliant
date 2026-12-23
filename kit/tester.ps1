@@ -74,8 +74,13 @@ function Choisir-Jeu {
     $d = New-Object Windows.Forms.FolderBrowserDialog
     $d.Description = "Dossier du jeu (PPSA01341-app0 ou PPSA01342-app0)"
     if ($d.ShowDialog() -ne 'OK') { throw "Aucun dossier de jeu choisi." }
+    # (Le dossier du dessus et l'archive .zar du jeu conviennent aussi.)
     foreach ($n in 'PPSA01341-app0', 'PPSA01342-app0') {
         if (Test-Path -LiteralPath (Join-Path $d.SelectedPath $n)) { return (Join-Path $d.SelectedPath $n) }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $d.SelectedPath 'eboot.bin'))) {
+        $zar = @(Get-ChildItem -LiteralPath $d.SelectedPath -Filter *.zar -File)
+        if ($zar.Count -eq 1) { return $zar[0].FullName }
     }
     $d.SelectedPath
 }
@@ -160,6 +165,7 @@ function Preparer($version, $lignes) {
         if ($Codes.ContainsKey([int]$p.ExitCode)) { break }
         Dire "La préparation s'est arrêtée ($(Raison $p.ExitCode)). Elle reprend où elle en était." Yellow
     }
+    if ($p.ExitCode -eq 3) { $Etat.jeu = ''; Garder }  # le dossier sera redemandé
     throw "La préparation des shaders a échoué : $(Raison $p.ExitCode)."
 }
 function Sauver-Journal($nom, $f) {
@@ -247,6 +253,9 @@ function Tester($t, $lignes) {
     $texte = Lire-Journal (Dernier-Journal $debut.AddSeconds(-2))
     if (($lignes -contains 'DS_NATIVE_WAVESG=1') -and $texte -notmatch 'the wave as one subgroup [^\r\n]*: on') {
         Dire "Ta carte ou ton pilote ne permet pas les vagues entières : ce test ne mesure rien." Yellow
+        $sansEffet = $true
+    } elseif (($lignes -contains 'DS_NATIVE_MAX_RECONV=1') -and $texte -match 'maximal reconvergence not declared') {
+        Dire "Ton pilote ne permet pas le mode rapide des shaders sans risque : il ne sera pas gardé." Yellow
         $sansEffet = $true
     } else { $sansEffet = $false }
     $image = Demander "L'image était-elle correcte (pas de noir, de scintillement ni de couleurs étranges) ?"
@@ -357,6 +366,7 @@ try {
 } catch {
     Dire "`n$($_.Exception.Message)" Red
     if ($Auto) { Dire $_.ScriptStackTrace; exit 1 }
+    if (-not $Etat.jeu) { Dire "Relance Tester.bat : il redemandera le dossier du jeu." }
     Dire "Les journaux sont dans $(Join-Path $Res 'journaux'). Envoie-les si tu ne vois pas d'où vient le problème."
     Read-Host "Appuie sur Entrée pour fermer" | Out-Null
     exit 1

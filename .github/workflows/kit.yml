@@ -70,6 +70,29 @@ jobs:
           & $lancer
           $apres = @(Get-Content "$e\jeu\appels.txt")
           Verifier 'reprise' (@($apres | Select-Object -Skip $avant | Where-Object { $_ -like '--control*' }).Count -eq 1)
+      - name: Essai au clavier, par Tester.bat
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $e = "$pwd\clavier été"
+          Copy-Item -Recurse "$pwd\essai été" $e
+          Remove-Item -Recurse "$e\resultats", "$e\resultats.zip", "$e\jeu\user"
+          New-Item -ItemType Directory "$e\resultats" | Out-Null
+          Copy-Item kit\Tester.bat $e
+          [IO.File]::WriteAllText("$e\resultats\etat.json", (@{ jeu = "$pwd\faux jeu"; echelle = 3; prepare = ''; resultats = @() } | ConvertTo-Json))
+          # commencer ; ouvrir le jeu ; image correcte ; garder l'échelle à 67 % ; pas de suite ; quitter
+          [IO.File]::WriteAllText("$pwd\reponses.txt", "1`r`n`r`no`r`nn`r`nn`r`n4`r`n")
+          Add-Type -Namespace T -Name K -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr x);'
+          $p = Start-Process "$e\Tester.bat" -RedirectStandardInput "$pwd\reponses.txt" -RedirectStandardOutput "$pwd\sortie.txt" -PassThru -NoNewWindow
+          for ($i = 0; $i -lt 70 -and -not $p.HasExited; $i++) {
+            Start-Sleep -Seconds 2
+            [T.K]::keybd_event(0x78, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 200; [T.K]::keybd_event(0x78, 0, 2, [UIntPtr]::Zero)
+          }
+          Get-Content sortie.txt
+          if (-not $p.HasExited) { throw 'le script attend encore' }
+          $s = [IO.File]::ReadAllText("$e\resultats\etat.json") | ConvertFrom-Json
+          if (@($s.resultats).Count -ne 1 -or $s.resultats[0].fps -ne 60 -or $s.echelle -ne 3 -or -not $s.resultats[0].image) { throw 'mauvais résultat' }
+          'ok : parcours au clavier'
       - name: Essai avec le vrai programme, sans jeu
         shell: powershell
         run: |
