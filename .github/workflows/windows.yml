@@ -8,6 +8,10 @@ on:
     branches: [amd-tuning]
   workflow_dispatch:
 
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
