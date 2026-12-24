@@ -573,6 +573,15 @@ pub fn spawn_host(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) ->
     Ok(())
 }
 
+/// Live Bink I/O threads: the title's movie player makes one a movie, which exits with it.
+static MOVIE_THREADS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether a Bink movie plays: its flips then keep the movie's own rate whatever the frame rate
+/// limit (`videoout::movie_cap`).
+pub fn movie_playing() -> bool {
+    MOVIE_THREADS.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// Starts a host thread that runs a guest thread function.
 pub fn spawn(t: &'static GuestThread) -> std::io::Result<()> {
     let host_stack = (t.stack_size as usize).max(256 << 10) + (1 << 20);
@@ -582,8 +591,17 @@ pub fn spawn(t: &'static GuestThread) -> std::io::Result<()> {
         Box::new(move || {
             enter(t);
             crate::debug!("thread '{}' start entry={:#x} arg={:#x}", t.name(), t.entry, t.arg);
+            let movie = t.name() == "Bink IO";
+            if movie {
+                MOVIE_THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::info!("a movie begins (thread {}): 60 flips a second until it ends", t.id);
+            }
             let v = run_entry(t, t.entry, t.arg, 0);
             run_key_destructors(t);
+            if movie {
+                MOVIE_THREADS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                crate::info!("a movie ended (thread {})", t.id);
+            }
             finish(t, v);
         }),
     )
