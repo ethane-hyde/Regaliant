@@ -41,7 +41,7 @@ jobs:
           # Un chemin avec espace et accent, comme chez un joueur.
           $e = "$pwd\essai été"
           New-Item -ItemType Directory $e, "$e\jeu", "$e\script", "$e\v1", "$e\v2", "$pwd\faux jeu" | Out-Null
-          Add-Type -TypeDefinition ([IO.File]::ReadAllText("$pwd\src\kit\faux.cs")) -OutputAssembly "$e\v1\regaliant.exe" -OutputType ConsoleApplication
+          Add-Type -TypeDefinition ([IO.File]::ReadAllText("$pwd\src\kit\faux.cs")) -OutputAssembly "$e\v1\regaliant.exe" -OutputType ConsoleApplication -ReferencedAssemblies System.Drawing, System.Core
           Copy-Item "$e\v1\regaliant.exe" "$e\v2"
           Copy-Item kit\script\tester.ps1 "$e\script"
           $lancer = { powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "$e\script\tester.ps1" -Auto -Jeu "$pwd\faux jeu" -Duree 2 -Calme 1; if ($LASTEXITCODE) { throw "le script a fini par $LASTEXITCODE" } }
@@ -61,7 +61,10 @@ jobs:
           Verifier '1% low, saccades, mémoire' ($par['0'].bas1 -eq 32 -and $par['0'].saccades -eq 1 -and $par['0'].vram -eq 5.2)
           $prep = @(Get-Content "$e\jeu\appels.txt" | Where-Object { $_ -like '--native-prepare*' }).Count
           Verifier "cinq préparations ($prep)" ($prep -eq 5)
+          Verifier 'limite retirée à chaque mesure' (@(Get-Content "$e\jeu\appels.txt" | Where-Object { $_ -eq 'sans limite' }).Count -ge 10)
           Expand-Archive "$e\resultats.zip" z
+          Verifier 'captures' (@(Get-ChildItem z\journaux -Filter *.jpg).Count -eq 9)
+          Verifier 'autres programmes' ($par['0'].autres -eq 3)
           Verifier 'archive sans le chemin du jeu' ((Test-Path z\resultats.md) -and (Test-Path z\journaux) -and -not (Test-Path z\etat.json))
           # Reprise : on enlève un résultat, seul ce test est refait.
           $avant = @(Get-Content "$e\jeu\appels.txt").Count
@@ -79,11 +82,11 @@ jobs:
           Remove-Item -Recurse "$e\resultats", "$e\resultats.zip", "$e\jeu\user"
           New-Item -ItemType Directory "$e\resultats" | Out-Null
           Copy-Item kit\Tester.bat $e
-          [IO.File]::WriteAllText("$e\resultats\etat.json", (@{ jeu = "$pwd\faux jeu"; echelle = 3; prepare = ''; resultats = @() } | ConvertTo-Json))
-          # commencer ; ouvrir le jeu ; image correcte ; garder l'échelle à 67 % ; pas de suite ; quitter
+          [IO.File]::WriteAllText("$e\resultats\etat.json", (@{ jeu = "$pwd\faux jeu"; echelle = 3; prepare = ''; resultats = @(@{ id = '0'; fps = $null }, @{ id = '1'; fps = 21 }) } | ConvertTo-Json))
+          # (l'état vient de l'ancien script : ses mesures sont écartées) commencer ; ouvrir le jeu ; image correcte ; garder l'échelle à 67 % ; pas de suite ; quitter
           [IO.File]::WriteAllText("$pwd\reponses.txt", "1`r`n`r`no`r`nn`r`nn`r`n4`r`n")
           Add-Type -Namespace T -Name K -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr x);'
-          $p = Start-Process "$e\Tester.bat" -RedirectStandardInput "$pwd\reponses.txt" -RedirectStandardOutput "$pwd\sortie.txt" -PassThru -NoNewWindow
+          $p = Start-Process "$e\Tester.bat" -ArgumentList '-MemoireMin 1 -VideoMax 99' -RedirectStandardInput "$pwd\reponses.txt" -RedirectStandardOutput "$pwd\sortie.txt" -PassThru -NoNewWindow
           for ($i = 0; $i -lt 70 -and -not $p.HasExited; $i++) {
             Start-Sleep -Seconds 2
             [T.K]::keybd_event(0x78, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 200; [T.K]::keybd_event(0x78, 0, 2, [UIntPtr]::Zero)

@@ -1,7 +1,7 @@
 ﻿# Installe et enchaîne les tests de Regaliant sur la RX 6700S : réglages, préparation des shaders,
 # lancement, mesure, comparaison. Tout reste dans le dossier du kit (Regaliant en mode portable).
 # -Auto : sans question ni touche, pour l'essai du script lui-même.
-param([switch]$Auto, [string]$Jeu, [int]$Duree = 60, [int]$Calme = 10)
+param([switch]$Auto, [string]$Jeu, [int]$Duree = 60, [int]$Calme = 10, [double]$MemoireMin = 12, [double]$VideoMax = 1)
 
 $ErrorActionPreference = 'Stop'
 $Kit = Split-Path -Parent $PSScriptRoot
@@ -13,7 +13,7 @@ $FichierEtat = Join-Path $Res 'etat.json'
 $Inv = [Globalization.CultureInfo]::InvariantCulture
 $SansBom = New-Object Text.UTF8Encoding($false)
 
-Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -Namespace Kit -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int k);
 [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);
@@ -52,7 +52,8 @@ function Ecrire($fichier, $lignes) { [IO.File]::WriteAllText($fichier, (($lignes
 function Nombre($s) { [double]::Parse($s, $Inv) }
 
 # --- L'état, gardé après chaque test : le script reprend où il s'est arrêté.
-$Etat = @{ jeu = ''; echelle = 3; prepare = ''; resultats = @() }
+# (kit : les mesures d'un script plus ancien ne se comparent pas à celles-ci et sont refaites.)
+$Etat = @{ kit = 2; jeu = ''; echelle = 3; prepare = ''; resultats = @() }
 function Garder {
     # Écrit à côté puis remplacé : une coupure au mauvais moment ne perd pas les mesures.
     [IO.File]::WriteAllText("$FichierEtat.new", ($Etat | ConvertTo-Json -Depth 6), $SansBom)
@@ -61,7 +62,9 @@ function Garder {
 function Lire-Etat {
     if (-not (Test-Path $FichierEtat)) { return }
     $e = [IO.File]::ReadAllText($FichierEtat) | ConvertFrom-Json
-    $script:Etat = @{ jeu = $e.jeu; echelle = [int]$e.echelle; prepare = $e.prepare; resultats = @($e.resultats) }
+    $anciens = $e.kit -ne $Etat.kit
+    if ($anciens -and @($e.resultats).Count) { Dire "Les mesures faites avec l'ancien script sont mises de côté : les tests reprennent au test 0." Yellow }
+    $script:Etat = @{ kit = $Etat.kit; jeu = $e.jeu; echelle = [int]$e.echelle; prepare = $e.prepare; resultats = @(if (-not $anciens) { $e.resultats }) }
 }
 function Resultat($id) { @($Etat.resultats | Where-Object { $_.id -eq $id }) | Select-Object -Last 1 }
 function Poser($r) { $Etat.resultats = @($Etat.resultats | Where-Object { $_.id -ne $r.id }) + $r; Garder }
@@ -102,11 +105,12 @@ function Installer {
 }
 function Regler($version, $lignes) {
     Copy-Item -Force (Join-Path $Kit "$version\regaliant.exe") $Exe
-    # Le préréglage Low (l'échelle de rendu à part), 1080p plein écran, sans limite, overlay complet.
+    # Le préréglage Low (l'échelle de rendu à part), 1080p plein écran, overlay complet. La limite est à
+    # 60 : sans elle, les vidéos du début défilent trop vite. Mesurer la retire.
     Ecrire (Join-Path $User 'pcsettings.txt') @(
         'Setting_PC_WindowMode = 2', "Setting_PC_RenderScale = $($Etat.echelle)", 'Setting_PC_GeometryDetail = 1',
         'Setting_PC_ShadowDistance = 3', 'Setting_PC_TextureFiltering = 0', 'Setting_PC_TextureDetail = 2',
-        'Setting_PC_FrameRateLimit = 2', 'Setting_PC_PerfOverlay = 2')
+        'Setting_PC_FrameRateLimit = 1', 'Setting_PC_PerfOverlay = 2')
     Ecrire (Join-Path $User 'display.txt') @('monitor=', 'resolution=1920x1080', 'refresh=0')
     Ecrire (Join-Path $User 'diagnostics.txt') (@('# Écrit par le kit de test') + $lignes)
 }
@@ -134,6 +138,41 @@ function Lire-Journal($f, [long]$position = 0) {
 function Attendre-Secteur {
     while ([Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -eq 'Offline' -and -not $Auto) {
         Read-Host "Le PC est sur batterie, ce qui fausserait les mesures. Branche-le puis appuie sur Entrée" | Out-Null
+    }
+}
+
+# --- Les autres programmes : la carte a 8 Go et le PC 20, que le jeu prend presque en entier.
+function Memoire-Video {
+    # (Par CIM : les noms des compteurs de Get-Counter changent avec la langue de Windows.)
+    $parPid = @{}
+    Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Name -match '^pid_(\d+)_') { $parPid[[int]$Matches[1]] += [double]$_.DedicatedUsage / 1GB }
+    }
+    foreach ($i in $parPid.Keys) {
+        if ($parPid[$i] -ge $VideoMax) {
+            $n = (Get-Process -Id $i -ErrorAction SilentlyContinue).ProcessName
+            if ($n -and $n -ne 'dwm') { '{0} ({1:N1} Go)' -f $n, $parPid[$i] }
+        }
+    }
+}
+function Verifier-PC {
+    $os = Get-CimInstance Win32_OperatingSystem
+    if ($os.TotalVirtualMemorySize / 1MB -lt 45) {
+        Dire ("Conseil : mémoire et fichier d'échange font {0:N0} Go en tout, le jeu en demande 35 à 40. Agrandis le fichier d'échange de Windows (voir le guide)." -f ($os.TotalVirtualMemorySize / 1MB)) Yellow
+    }
+    while ($true) {
+        $libre = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
+        $video = @(Memoire-Video)
+        if ($libre -ge $MemoireMin -and -not $video.Count) { return }
+        if ($libre -lt $MemoireMin) {
+            Dire ("`nIl reste {0:N1} Go de mémoire libre, il en faudrait {1:N0}. Les plus gros programmes :" -f $libre, $MemoireMin) Yellow
+            Get-Process | Group-Object ProcessName | ForEach-Object { [pscustomobject]@{ n = $_.Name; go = ($_.Group | Measure-Object WorkingSet64 -Sum).Sum / 1GB } } |
+                Sort-Object go -Descending | Select-Object -First 6 | ForEach-Object { Dire ('  {0,-28} {1:N1} Go' -f $_.n, $_.go) }
+        }
+        if ($video.Count) { Dire "`nCes programmes occupent la mémoire de la carte graphique : $($video -join ', ')." Yellow }
+        if ($Auto) { return }
+        if ((Get-Process vmmem* -ErrorAction SilentlyContinue) -and (Demander "Arrêter WSL ? Tout ce qui tourne dedans sera coupé." $false)) { wsl.exe --shutdown; Start-Sleep -Seconds 5 }
+        if ((Read-Host "Ferme ces programmes puis appuie sur Entrée, ou tape C pour continuer quand même").Trim() -eq 'c') { return }
     }
 }
 $Codes = @{ 3 = "les fichiers du jeu ne conviennent pas (il faut la version 01.007.000 déchiffrée)"; 5 = "la carte graphique a cessé de répondre"; 7 = "mémoire insuffisante"
@@ -187,6 +226,7 @@ function Attendre-Touche($p) {
 }
 function Mesurer($p, $journal, $commandes, $calme) {
     Bip 1
+    [IO.File]::AppendAllText($commandes, "pcset Setting_PC_FrameRateLimit 2`n")
     Start-Sleep -Seconds $calme
     $position = (Get-Item $journal).Length
     [IO.File]::AppendAllText($commandes, "frametimes`n")
@@ -212,8 +252,24 @@ function Mesurer($p, $journal, $commandes, $calme) {
         p99 = $p99
         saccades = & $v 'over ms: 25 \d+, 50 (\d+)'
         gpu = & $v 'ours GPU 3D (\d+)%'
+        autres = & $v "others' CPU (\d+)%"
         vram = & $v 'ours GPU 3D \d+%, video memory ([\d.]+) GB'
     }
+}
+function Capturer($p, $journal, $commandes, $id) {
+    [IO.File]::AppendAllText($commandes, "shot image`n")
+    $png = Join-Path (Split-Path $journal) 'image.png'
+    for ($n = 0; $n -lt 30 -and -not $p.HasExited -and -not (Test-Path $png); $n++) { Start-Sleep -Milliseconds 500 }
+    if (-not (Test-Path $png)) { return }
+    Start-Sleep -Seconds 3
+    try {
+        $i = [Drawing.Image]::FromFile($png)
+        $petite = New-Object Drawing.Bitmap $i, 1920, ([int](1920 * $i.Height / $i.Width))
+        $d = Join-Path $Res 'journaux'
+        New-Item -ItemType Directory -Force $d | Out-Null
+        $petite.Save((Join-Path $d "test-$id.jpg"), [Drawing.Imaging.ImageFormat]::Jpeg)
+        $petite.Dispose(); $i.Dispose()
+    } catch { Dire "Capture d'écran impossible : $($_.Exception.Message)" Yellow }
 }
 function Tester($t, $lignes) {
     while ($true) {
@@ -221,6 +277,7 @@ function Tester($t, $lignes) {
         Attendre-Secteur
         Regler $t.version $lignes
         Preparer $t.version $lignes
+        Verifier-PC
         if (-not $Auto) {
             Dire "Le jeu va s'ouvrir :"
             Dire "  1. Charge ta sauvegarde, place-toi au même endroit que d'habitude et ne touche plus à la caméra."
@@ -238,15 +295,21 @@ function Tester($t, $lignes) {
             $journal = Dernier-Journal $debut.AddSeconds(-2)
             if (-not $journal) { throw "Le journal du jeu est introuvable dans $User\logs." }
             $fixe = Mesurer $p $journal $commandes $Calme
+            if ($fixe) { Capturer $p $journal $commandes $t.id }
             if ($fixe -and $t.marche -and (Attendre-Touche $p)) { $marche = Mesurer $p $journal $commandes 1 }
         }
         if (-not $p.HasExited) { [IO.File]::AppendAllText($commandes, "quit`n") }
         if (-not $p.WaitForExit(60000)) { Dire "Le jeu ne se ferme pas. Ferme-le toi-même pour continuer." Yellow; $p.WaitForExit() }
         Sauver-Journal "test-$($t.id)" (Dernier-Journal $debut.AddSeconds(-2))
         if ($fixe) { break }
-        Dire "Aucune mesure : le jeu s'est fermé avant la fin ($(Raison $p.ExitCode))." Yellow
+        if ($p.ExitCode -eq 0 -and -not $Auto) {
+            Dire "Aucune mesure : le jeu a été fermé avant la fin. C'est l'appui sur F9, une fois en jeu, qui la lance." Yellow
+            if (Demander "Recommencer ce test ?") { continue }
+            return  # rien de noté : le test sera reproposé
+        }
+        Dire "Aucune mesure : le jeu s'est arrêté avant la fin ($(Raison $p.ExitCode))." Yellow
         if ($Auto -or -not (Demander "Recommencer ce test ?")) {
-            Poser ([pscustomobject]@{ id = $t.id; nom = $t.nom; lignes = @($lignes); fps = $null; bas1 = $null; p99 = $null; saccades = $null; gpu = $null; vram = $null; marche = $null; marcheBas1 = $null; image = $false; sansEffet = $false; code = $p.ExitCode })
+            Poser ([pscustomobject]@{ id = $t.id; nom = $t.nom; lignes = @($lignes); fps = $null; bas1 = $null; p99 = $null; saccades = $null; gpu = $null; vram = $null; autres = $null; marche = $null; marcheBas1 = $null; image = $false; sansEffet = $false; code = $p.ExitCode })
             return
         }
     }
@@ -259,9 +322,10 @@ function Tester($t, $lignes) {
         $sansEffet = $true
     } else { $sansEffet = $false }
     $image = Demander "L'image était-elle correcte (pas de noir, de scintillement ni de couleurs étranges) ?"
-    Poser ([pscustomobject]@{ id = $t.id; nom = $t.nom; lignes = @($lignes); fps = $fixe.fps; bas1 = $fixe.bas1; p99 = $fixe.p99; saccades = $fixe.saccades; gpu = $fixe.gpu; vram = $fixe.vram
+    Poser ([pscustomobject]@{ id = $t.id; nom = $t.nom; lignes = @($lignes); fps = $fixe.fps; bas1 = $fixe.bas1; p99 = $fixe.p99; saccades = $fixe.saccades; gpu = $fixe.gpu; vram = $fixe.vram; autres = $fixe.autres
         marche = if ($marche) { $marche.fps } else { $null }; marcheBas1 = if ($marche) { $marche.bas1 } else { $null }; image = $image; sansEffet = $sansEffet; code = $p.ExitCode })
     Dire ("{0:N1} fps, 1% low {1:N0}, GPU {2} %" -f $fixe.fps, $fixe.bas1, $fixe.gpu) White
+    if ($fixe.autres -gt 60) { Dire "D'autres programmes ont occupé le processeur à $($fixe.autres) % d'un cœur pendant la mesure, ce qui la fausse." Yellow }
 }
 
 # --- Le choix : un réglage est gardé avec une image correcte, au moins 2 % de fps en plus et un 1% low
@@ -286,14 +350,14 @@ function Bilan {
     $carte = (Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) (pilote $($_.DriverVersion))" }) -join ', '
     $l = @('# Résultats des tests de Regaliant', '', "Carte : $carte  ", "Processeur : $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim())  ",
         "Échelle de rendu : $(if ($Etat.echelle -eq 6) { '100 %' } else { '67 %' }), 1080p, mesures de $Duree s", '',
-        '| Test | fps | écart | 1% low | images de plus de 50 ms | GPU % | mémoire vidéo (Go) | en marchant : fps / 1% low | image correcte |', '|---|---|---|---|---|---|---|---|---|')
+        '| Test | fps | écart | 1% low | images de plus de 50 ms | GPU % | mémoire vidéo (Go) | autres programmes (% d'un cœur) | en marchant : fps / 1% low | image correcte |', '|---|---|---|---|---|---|---|---|---|---|')
     foreach ($t in $Tests) {
         $r = Resultat $t.id
         if (-not $r) { continue }
         $ref = Reference $t
         $e = if ($ref -and $ref.fps -and $r.fps) { (100 * ($r.fps / $ref.fps - 1)).ToString('+0.0;-0.0;0', $Inv).Replace('.', ',') + " % / test $($ref.id)" } else { '-' }
         $image = if (-not $r.fps) { "pas de mesure : $(Raison $r.code)" } elseif ($r.sansEffet) { 'réglage refusé par la carte' } elseif ($r.image) { 'oui' } else { 'non' }
-        $l += "| $($t.id). $($t.nom) | $(& $n $r.fps) | $e | $(& $n $r.bas1 'N0') | $(& $n $r.saccades 'N0') | $(& $n $r.gpu 'N0') | $(& $n $r.vram) | $(& $n $r.marche) / $(& $n $r.marcheBas1 'N0') | $image |"
+        $l += "| $($t.id). $($t.nom) | $(& $n $r.fps) | $e | $(& $n $r.bas1 'N0') | $(& $n $r.saccades 'N0') | $(& $n $r.gpu 'N0') | $(& $n $r.vram) | $(& $n $r.autres 'N0') | $(& $n $r.marche) / $(& $n $r.marcheBas1 'N0') | $image |"
     }
     $m = Resultat 'M'
     if ($m) { $l += @('', 'Réglages gardés :', '', '```') + $(if (@($m.lignes).Count) { @($m.lignes) } else { 'aucun' }) + '```' }
@@ -310,9 +374,11 @@ function Bilan {
 
 function Enchainer {
     foreach ($t in $Tests) {
-        if (Resultat $t.id) { continue }
+        $r = Resultat $t.id
+        if ($r -and ($r.fps -or $t.id -ne '0')) { continue }  # (sans le test 0, les autres n'ont pas de repère)
         Tester $t @(Lignes-Test $t)
         $r = Resultat $t.id
+        if (-not $r) { return }
         if ($t.id -eq '0') {
             if (-not $r.fps) { throw "Le test de référence n'a pas abouti : les autres n'auraient rien à quoi se comparer." }
             if ($r.gpu -gt 0 -and $r.gpu -lt 90 -and $Etat.echelle -eq 3) {
