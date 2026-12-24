@@ -166,6 +166,15 @@ pub fn flip_time(n: u64) -> Option<Instant> {
 static FLIP_CV: Condvar = Condvar::new();
 static VBLANK_CV: Condvar = Condvar::new();
 
+/// `tune frame_cap`, but 60 while a movie plays: the title's movies are 30 frames a second and
+/// move on by its flips, two a frame, while their sound is a stream of its own in real time.
+/// Uncapped at ~110 flips a second they ran 1.8 times too fast and the sound went on after them
+/// (an RX 6700S on a 165 Hz screen, 2026-12-24); at 30 they ran at half speed. (After
+/// Regaliant-X's movie cap.)
+fn movie_cap() -> u64 {
+    if crate::thread::movie_playing() { 60 } else { crate::gpu::tune::frame_cap() }
+}
+
 fn vblank_thread() {
     crate::log::set_thread_name("vblank");
     // (`DS_SIM_HANG_AT=<s>`, a test: this thread stops that long after it began, no flip from
@@ -186,7 +195,7 @@ fn vblank_thread() {
     // The uncapped frame rate (`tune uncapped`): on the thread's own timer the vblanks come at
     // UNCAPPED_HZ while it is on (an explicit DS_VBLANK_HZ stays the rate).
     let uncapped_period = Duration::from_nanos((1e9 / UNCAPPED_HZ) as u64);
-    let period_now = || if hz.is_none() && crate::gpu::tune::uncapped() { uncapped_period } else { base };
+    let period_now = || if hz.is_none() && crate::gpu::tune::uncapped() && !crate::thread::movie_playing() { uncapped_period } else { base };
     let mut period = period_now();
     if period != base {
         crate::info!("vblank at {:.2} Hz (the frame rate uncapped)", 1.0 / period.as_secs_f64());
@@ -278,7 +287,7 @@ fn vblank_thread() {
             if uncapped {
                 return Duration::ZERO;
             }
-            let cap = crate::gpu::tune::frame_cap();
+            let cap = movie_cap();
             let own = base * (flip_rate + 1);
             if cap > 0 { own.max(Duration::from_secs_f64(1.0 / cap as f64)) } else { own }
         };
@@ -339,7 +348,7 @@ fn vblank_thread() {
                 p.vblank_time = crate::hle::kernel::time::process_time_us();
                 p.vblank_tsc = unsafe { core::arch::x86_64::_rdtsc() };
             }
-            let cap = crate::gpu::tune::frame_cap();
+            let cap = movie_cap();
             // The frame limit in frames a second (None: uncapped): the title's own flip rate
             // (every vblank of its 59.94 Hz, or every second or third), `tune frame_cap` under it.
             let limit_fps: Option<f64> = (!uncapped).then(|| {
@@ -351,7 +360,13 @@ fn vblank_thread() {
                 Some(display) if grid => {
                     let hz = 1.0 / display.as_secs_f64();
                     let forced = crate::displayclock::forced_refreshes();
-                    match limit_fps.filter(|_| forced.is_none()).and_then(|f| crate::displayclock::mixed_refreshes(hz, f)) {
+                    match limit_fps.filter(|_| forced.is_none()).and_then(|f| {
+                        // (A movie keeps its speed on any screen: 2 or 3 refreshes a flip at 165 Hz,
+                        // where an even 3 gives 55 flips a second.)
+                        let r = hz / f;
+                        let uneven = r > 1.0 && (r - r.round()).abs() > 0.01 * r;
+                        if crate::thread::movie_playing() && uneven { Some(r) } else { crate::displayclock::mixed_refreshes(hz, f) }
+                    }) {
                         // (The pace stays the limit's own time: the game's physics step.)
                         Some(r) => {
                             if (r - mix_r).abs() > 0.01 {
