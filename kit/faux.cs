@@ -24,11 +24,12 @@ class Faux {
             Thread.Sleep(250);
             if (on("DS_TRIM_DISTANCE=1") && (DateTime.Now - t).TotalSeconds > 4) return 5;
             log.WriteLine(string.Format(CultureInfo.InvariantCulture, "performance overlay: FPS {0:F0}   1% low {1:F0}   0.1% low 30", fps, fps * 0.8));
+            log.WriteLine("native exec: CPU by thread over 10 s, 900 ms a second in all: " + ((DateTime.Now - t).TotalSeconds < 5 ? "native-prebuild# 1800 (4), " : "") + "vblank 60 (1)");
             string[] l; try { l = File.ReadAllText(c).Split('\n'); } catch (IOException) { continue; }
             for (; lu < l.Length - 1; lu++) {
                 if (l[lu] == "quit") return 0;
-                if (l[lu] == "pcset Setting_PC_FrameRateLimit 2") File.AppendAllText(Path.Combine(ici, "appels.txt"), "sans limite\n");
-                if (l[lu] == "shot image") using (var b = new System.Drawing.Bitmap(3840, 2160)) b.Save(Path.Combine(dir, "image.png"));
+                if (l[lu] == "shot image") using (var b = new System.Drawing.Bitmap(3840, 2160)) b.Save(Path.Combine(dir, "image-native.png"));
+                if (l[lu] == "frametimes" && (DateTime.Now - t).TotalSeconds < 5) File.AppendAllText(Path.Combine(ici, "appels.txt"), "trop tôt\n");
                 if (l[lu] == "frametimes") log.WriteLine(string.Format(CultureInfo.InvariantCulture, "frame times at flip 900: 300 intervals, {0:F2} flips/s; ms mean 16.0, p50 16.0, p90 17.0, p99 {1:F1}, max 60.0; by vblanks 1:300; stalls (>2x median) 1 (60 ms); worst 60 ms (flip 3); over ms: 25 4, 50 1, 100 0, 250 0, 1000 0; ; host: others' GPU 3D 1.0%, video memory 0.5 GB; others' CPU 3% of a logical CPU; ours GPU 3D {2}%, video memory 5.2 GB (60 samples, 1.0 ms each)", fps, 1000 / fps * 1.3, pleine ? 98 : 80));
             }
         }

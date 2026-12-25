@@ -1,7 +1,7 @@
 ﻿# Installe et enchaîne les tests de Regaliant sur la RX 6700S : réglages, préparation des shaders,
 # lancement, mesure, comparaison. Tout reste dans le dossier du kit (Regaliant en mode portable).
 # -Auto : sans question ni touche, pour l'essai du script lui-même.
-param([switch]$Auto, [string]$Jeu, [int]$Duree = 60, [int]$Calme = 10, [double]$MemoireMin = 12, [double]$VideoMax = 1)
+param([switch]$Auto, [string]$Jeu, [int]$Duree = 60, [int]$Calme = 10, [int]$Compilation = 300, [double]$MemoireMin = 12, [double]$VideoMax = 1)
 
 $ErrorActionPreference = 'Stop'
 $Kit = Split-Path -Parent $PSScriptRoot
@@ -105,12 +105,11 @@ function Installer {
 }
 function Regler($version, $lignes) {
     Copy-Item -Force (Join-Path $Kit "$version\regaliant.exe") $Exe
-    # Le préréglage Low (l'échelle de rendu à part), 1080p plein écran, overlay complet. La limite est à
-    # 60 : sans elle, les vidéos du début défilent trop vite. Mesurer la retire.
+    # Le préréglage Low (l'échelle de rendu à part), 1080p plein écran, sans limite, overlay complet.
     Ecrire (Join-Path $User 'pcsettings.txt') @(
         'Setting_PC_WindowMode = 2', "Setting_PC_RenderScale = $($Etat.echelle)", 'Setting_PC_GeometryDetail = 1',
         'Setting_PC_ShadowDistance = 3', 'Setting_PC_TextureFiltering = 0', 'Setting_PC_TextureDetail = 2',
-        'Setting_PC_FrameRateLimit = 1', 'Setting_PC_PerfOverlay = 2')
+        'Setting_PC_FrameRateLimit = 2', 'Setting_PC_PerfOverlay = 2')
     Ecrire (Join-Path $User 'display.txt') @('monitor=', 'resolution=1920x1080', 'refresh=0')
     Ecrire (Join-Path $User 'diagnostics.txt') (@('# Écrit par le kit de test') + $lignes)
 }
@@ -175,7 +174,7 @@ function Verifier-PC {
         if ((Read-Host "Ferme ces programmes puis appuie sur Entrée, ou tape C pour continuer quand même").Trim() -eq 'c') { return }
     }
 }
-$Codes = @{ 3 = "les fichiers du jeu ne conviennent pas (il faut la version 01.007.000 déchiffrée)"; 5 = "la carte graphique a cessé de répondre"; 7 = "mémoire insuffisante"
+$Codes = @{ 2 = "aucun fichier de shaders dans le dossier du jeu"; 3 = "les fichiers du jeu ne conviennent pas (il faut la version 01.007.000 déchiffrée)"; 5 = "la carte graphique a cessé de répondre"; 7 = "mémoire insuffisante"
     8 = "processeur non pris en charge"; 9 = "Regaliant est déjà ouvert"; 10 = "démarrage impossible, redémarre le PC"; 11 = "carte graphique inutilisable, mets à jour le pilote" }
 function Raison($code) { if ($Codes.ContainsKey([int]$code)) { $Codes[[int]$code] } else { "code $code" } }
 
@@ -204,7 +203,10 @@ function Preparer($version, $lignes) {
         if ($Codes.ContainsKey([int]$p.ExitCode)) { break }
         Dire "La préparation s'est arrêtée ($(Raison $p.ExitCode)). Elle reprend où elle en était." Yellow
     }
-    if ($p.ExitCode -eq 3) { $Etat.jeu = ''; Garder }  # le dossier sera redemandé
+    if ($p.ExitCode -eq 3 -and (Lire-Journal (Dernier-Journal $debut.AddSeconds(-2))) -notmatch 'game files:') {
+        throw "La préparation des shaders a échoué : carte graphique ou dossier des shaders inutilisable. Mets à jour le pilote."
+    }
+    if ($p.ExitCode -in 2, 3) { $Etat.jeu = ''; Garder }  # le dossier sera redemandé
     throw "La préparation des shaders a échoué : $(Raison $p.ExitCode)."
 }
 function Sauver-Journal($nom, $f) {
@@ -224,9 +226,20 @@ function Attendre-Touche($p) {
     }
     $false
 }
+# Les shaders rencontrés pour la première fois se compilent en arrière-plan sur près de deux cœurs :
+# un premier passage paraîtrait plus lent que les suivants. La mesure attend qu'ils soient faits.
+function Attendre-Compilation($p, $journal) {
+    $position = (Get-Item $journal).Length
+    for ($t = 0; $t -lt $Compilation -and -not $p.HasExited; $t++) {
+        Start-Sleep -Seconds 1
+        $l = [regex]::Matches((Lire-Journal $journal $position), 'CPU by thread over .*\n')
+        if (-not $l.Count) { if ($t -ge 25) { return } else { continue } }
+        $m = [regex]::Match($l[$l.Count - 1].Value, 'native-prebuild# (\d+)')
+        if (-not $m.Success -or [int]$m.Groups[1].Value -lt 150) { return }
+    }
+    if (-not $p.HasExited) { Dire "Des shaders se compilaient encore pendant la mesure : ce test est à refaire une fois." Yellow }
+}
 function Mesurer($p, $journal, $commandes, $calme) {
-    Bip 1
-    [IO.File]::AppendAllText($commandes, "pcset Setting_PC_FrameRateLimit 2`n")
     Start-Sleep -Seconds $calme
     $position = (Get-Item $journal).Length
     [IO.File]::AppendAllText($commandes, "frametimes`n")
@@ -242,10 +255,9 @@ function Mesurer($p, $journal, $commandes, $calme) {
     if ($temps.Count -lt 2) { return $null }
     $l = $temps[$temps.Count - 1].Groups[1].Value
     $v = { param($motif) $m = [regex]::Match($l, $motif); if ($m.Success) { Nombre $m.Groups[1].Value } else { $null } }
-    # (L'overlay couvre les 20 dernières secondes : sa première ligne déborde sur l'attente d'avant.)
-    $bas = @([regex]::Matches($texte, 'performance overlay: .*? 1% low (\d+)') | Select-Object -Skip 1 | ForEach-Object { Nombre $_.Groups[1].Value })
+    # (L'overlay couvre les 20 dernières secondes : ses premières lignes débordent sur ce qui précède.)
+    $bas = @([regex]::Matches($texte, 'performance overlay: .*? 1% low (\d+)') | Select-Object -Skip $(if ($calme -lt 10) { 2 } else { 1 }) | ForEach-Object { Nombre $_.Groups[1].Value })
     $p99 = & $v 'p99 ([\d.]+)'
-    Bip 2
     @{
         fps = & $v '([\d.]+) flips/s'
         bas1 = if ($bas.Count) { [Math]::Round(($bas | Measure-Object -Average).Average, 1) } elseif ($p99) { [Math]::Round(1000 / $p99, 1) } else { $null }
@@ -258,7 +270,7 @@ function Mesurer($p, $journal, $commandes, $calme) {
 }
 function Capturer($p, $journal, $commandes, $id) {
     [IO.File]::AppendAllText($commandes, "shot image`n")
-    $png = Join-Path (Split-Path $journal) 'image.png'
+    $png = Join-Path (Split-Path $journal) 'image-native.png'
     for ($n = 0; $n -lt 30 -and -not $p.HasExited -and -not (Test-Path $png); $n++) { Start-Sleep -Milliseconds 500 }
     if (-not (Test-Path $png)) { return }
     Start-Sleep -Seconds 3
@@ -281,7 +293,7 @@ function Tester($t, $lignes) {
         if (-not $Auto) {
             Dire "Le jeu va s'ouvrir :"
             Dire "  1. Charge ta sauvegarde, place-toi au même endroit que d'habitude et ne touche plus à la caméra."
-            Dire "  2. Attends une minute, puis appuie sur F9. Un bip : la mesure dure $($Calme + $Duree) secondes. Deux bips : elle est finie."
+            Dire "  2. Attends une minute, puis appuie sur F9. Un bip : ne bouge plus. Deux bips, au bout d'une à six minutes : c'est fini."
             if ($t.marche) { Dire "  3. Appuie encore sur F9, puis marche sur ton trajet habituel jusqu'aux deux bips suivants." }
             Dire "Le jeu se ferme ensuite tout seul. Regarde si l'image est correcte pendant ce temps."
             Read-Host "Appuie sur Entrée pour l'ouvrir" | Out-Null
@@ -294,11 +306,26 @@ function Tester($t, $lignes) {
         if (Attendre-Touche $p) {
             $journal = Dernier-Journal $debut.AddSeconds(-2)
             if (-not $journal) { throw "Le journal du jeu est introuvable dans $User\logs." }
+            Bip 1
+            Attendre-Compilation $p $journal
             $fixe = Mesurer $p $journal $commandes $Calme
-            if ($fixe) { Capturer $p $journal $commandes $t.id }
-            if ($fixe -and $t.marche -and (Attendre-Touche $p)) { $marche = Mesurer $p $journal $commandes 1 }
+            if ($fixe) { Capturer $p $journal $commandes $t.id; Bip 2 }
+            if ($fixe -and $t.marche -and (Attendre-Touche $p)) {
+                Bip 1
+                $marche = Mesurer $p $journal $commandes 1
+                Bip 2
+            }
+            if (-not $p.HasExited) {
+                # Le détail de quelques images dans le journal : où passe le temps de la carte et des threads.
+                [IO.File]::AppendAllText($commandes, "native gpuprofile`nnative timeline 3`n")
+                Start-Sleep -Seconds 4
+            }
         }
-        if (-not $p.HasExited) { [IO.File]::AppendAllText($commandes, "quit`n") }
+        if (-not $p.HasExited) {
+            # (Fermer la fenêtre laisse finir une sauvegarde en cours, « quit » non.)
+            $fenetre = Get-Process regaliant -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+            if (-not $fenetre -or -not $fenetre.CloseMainWindow() -or -not $p.WaitForExit(20000)) { [IO.File]::AppendAllText($commandes, "quit`n") }
+        }
         if (-not $p.WaitForExit(60000)) { Dire "Le jeu ne se ferme pas. Ferme-le toi-même pour continuer." Yellow; $p.WaitForExit() }
         Sauver-Journal "test-$($t.id)" (Dernier-Journal $debut.AddSeconds(-2))
         if ($fixe) { break }
@@ -309,6 +336,7 @@ function Tester($t, $lignes) {
         }
         Dire "Aucune mesure : le jeu s'est arrêté avant la fin ($(Raison $p.ExitCode))." Yellow
         if ($Auto -or -not (Demander "Recommencer ce test ?")) {
+            if ((Resultat $t.id).fps) { return }  # la mesure d'avant reste
             Poser ([pscustomobject]@{ id = $t.id; nom = $t.nom; lignes = @($lignes); fps = $null; bas1 = $null; p99 = $null; saccades = $null; gpu = $null; vram = $null; autres = $null; marche = $null; marcheBas1 = $null; image = $false; sansEffet = $false; code = $p.ExitCode })
             return
         }
@@ -330,12 +358,15 @@ function Tester($t, $lignes) {
 
 # --- Le choix : un réglage est gardé avec une image correcte, au moins 2 % de fps en plus et un 1% low
 # qui ne perd pas plus de 5 %.
+function Pareil($a, $b) { (@($a | Where-Object { $_ }) -join ';') -eq (@($b | Where-Object { $_ }) -join ';') }
+# Le résultat d'un test, s'il a été fait avec les lignes que ce test aurait maintenant.
+function Valable($t) { $r = Resultat $t.id; if ($r -and (Pareil $r.lignes (Lignes-Test $t))) { $r } }
 function Aide($r, $ref) { $r -and $ref -and $r.image -and -not $r.sansEffet -and $r.fps -and $ref.fps -and $r.fps -ge 1.02 * $ref.fps -and $r.bas1 -ge 0.95 * $ref.bas1 }
 function Base { if (Aide (Resultat '1') (Resultat '0')) { Resultat '1' } else { Resultat '0' } }
 function Lignes-Base { @((Base).lignes) | Where-Object { $_ } }
 function Lignes-Gagnantes {
     $l = @(Lignes-Base)
-    foreach ($t in $Tests | Where-Object { $_.id -in '2', '3', '4', '5', '6' }) { if (Aide (Resultat $t.id) (Base)) { $l += $t.plus } }
+    foreach ($t in $Tests | Where-Object { $_.id -in '2', '3', '4', '5', '6' }) { if (Aide (Valable $t) (Base)) { $l += $t.plus } }
     $l
 }
 function Lignes-Test($t) {
@@ -350,10 +381,11 @@ function Bilan {
     $carte = (Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) (pilote $($_.DriverVersion))" }) -join ', '
     $l = @('# Résultats des tests de Regaliant', '', "Carte : $carte  ", "Processeur : $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim())  ",
         "Échelle de rendu : $(if ($Etat.echelle -eq 6) { '100 %' } else { '67 %' }), 1080p, mesures de $Duree s", '',
-        '| Test | fps | écart | 1% low | images de plus de 50 ms | GPU % | mémoire vidéo (Go) | autres programmes (% d'un cœur) | en marchant : fps / 1% low | image correcte |', '|---|---|---|---|---|---|---|---|---|---|')
+        '| Test | fps | écart | 1% low | images de plus de 50 ms | GPU % | mémoire vidéo (Go) | autres programmes (% d''un cœur) | en marchant : fps / 1% low | image correcte |', '|---|---|---|---|---|---|---|---|---|---|')
     foreach ($t in $Tests) {
         $r = Resultat $t.id
         if (-not $r) { continue }
+        if (-not (Valable $t)) { $l += "| $($t.id). $($t.nom) | à refaire : les réglages gardés ont changé depuis | | | | | | | | |"; continue }
         $ref = Reference $t
         $e = if ($ref -and $ref.fps -and $r.fps) { (100 * ($r.fps / $ref.fps - 1)).ToString('+0.0;-0.0;0', $Inv).Replace('.', ',') + " % / test $($ref.id)" } else { '-' }
         $image = if (-not $r.fps) { "pas de mesure : $(Raison $r.code)" } elseif ($r.sansEffet) { 'réglage refusé par la carte' } elseif ($r.image) { 'oui' } else { 'non' }
@@ -374,21 +406,13 @@ function Bilan {
 
 function Enchainer {
     foreach ($t in $Tests) {
-        $r = Resultat $t.id
+        $r = Valable $t
         if ($r -and ($r.fps -or $t.id -ne '0')) { continue }  # (sans le test 0, les autres n'ont pas de repère)
         Tester $t @(Lignes-Test $t)
         $r = Resultat $t.id
         if (-not $r) { return }
         if ($t.id -eq '0') {
             if (-not $r.fps) { throw "Le test de référence n'a pas abouti : les autres n'auraient rien à quoi se comparer." }
-            if ($r.gpu -gt 0 -and $r.gpu -lt 90 -and $Etat.echelle -eq 3) {
-                Dire "La carte graphique n'est utilisée qu'à $($r.gpu) % : le processeur limite, et les tests ne montreraient presque rien." Yellow
-                if (Demander "Passer l'échelle de rendu à 100 % et refaire ce test ?") {
-                    $Etat.echelle = 6
-                    Tester $t @()
-                    if (-not (Resultat '0').fps) { throw "Le test de référence n'a pas abouti." }
-                }
-            }
         }
         Bilan
         if ($t.id -ne $Tests[-1].id -and -not (Demander "`nPasser au test suivant maintenant ? (non : le script reprendra ici la prochaine fois)")) { return }

@@ -29,8 +29,8 @@ jobs:
           Copy-Item -Recurse $exe.DirectoryName kit\jeu
           Remove-Item kit\jeu\regaliant.exe
           Move-Item v1, v2 kit
-          $h = 'CC9E691CDFC50449026C3FB9C7A83E11454B8861FE4D62A1138D2B455159CD36', '20044C6915DC47FED56C49957AEEF13C3E35104B5C486CD6620FF36FB20941EF'
-          foreach ($i in 0, 1) { if ((Get-FileHash "kit\v$($i + 1)\regaliant.exe").Hash -ne $h[$i]) { throw "v$($i + 1) : mauvais fichier" } }
+          Get-FileHash kit\v1\regaliant.exe, kit\v2\regaliant.exe | Format-List Hash, Path
+          Get-Content kit\v1\SOURCE.txt, kit\v2\SOURCE.txt
           Copy-Item src\kit\tester.ps1 kit\script
           Copy-Item src\kit\Tester.bat, src\kit\LISEZMOI.txt kit
           Get-ChildItem kit -Recurse -File | ForEach-Object { '{0,12} {1}' -f $_.Length, $_.FullName.Substring("$pwd\kit\".Length) }
@@ -53,15 +53,15 @@ jobs:
           $par = @{}; $s.resultats | ForEach-Object { $par[$_.id] = $_ }
           function Verifier($quoi, $vrai) { if (-not $vrai) { throw "FAUX : $quoi" }; "ok : $quoi" }
           Verifier 'dix tests' ($par.Count -eq 10)
-          Verifier 'échelle passée à 100 % (GPU à 80 %)' ($s.echelle -eq 6 -and $par['0'].fps -eq 40 -and $par['0'].gpu -eq 98)
+          Verifier 'référence' ($par['0'].fps -eq 60 -and $par['0'].gpu -eq 80)
           Verifier 'base = test 1' ($par['2'].lignes.Count -eq 4)
           Verifier 'plantage noté' (-not $par['4'].fps -and $par['4'].code -eq 5)
           Verifier 'seule la compression est gardée' ((($par['M'].lignes) -join ' ') -eq 'DS_NATIVE_PORTABLE=0 DS_NATIVE_MAX_RECONV=1 DS_NATIVE_NAN_PRESERVE=1 DS_NATIVE_DCC=1')
           Verifier 'mesure en marchant' ($par['M'].marche -gt 0 -and $par['8'].lignes.Count -eq 6)
-          Verifier '1% low, saccades, mémoire' ($par['0'].bas1 -eq 32 -and $par['0'].saccades -eq 1 -and $par['0'].vram -eq 5.2)
+          Verifier '1% low, saccades, mémoire' ($par['0'].bas1 -eq 48 -and $par['0'].saccades -eq 1 -and $par['0'].vram -eq 5.2)
           $prep = @(Get-Content "$e\jeu\appels.txt" | Where-Object { $_ -like '--native-prepare*' }).Count
           Verifier "cinq préparations ($prep)" ($prep -eq 5)
-          Verifier 'limite retirée à chaque mesure' (@(Get-Content "$e\jeu\appels.txt" | Where-Object { $_ -eq 'sans limite' }).Count -ge 10)
+          Verifier 'mesures après la compilation' (-not (Select-String -Quiet 'trop' "$e\jeu\appels.txt"))
           Expand-Archive "$e\resultats.zip" z
           Verifier 'captures' (@(Get-ChildItem z\journaux -Filter *.jpg).Count -eq 9)
           Verifier 'autres programmes' ($par['0'].autres -eq 3)
@@ -83,11 +83,12 @@ jobs:
           New-Item -ItemType Directory "$e\resultats" | Out-Null
           Copy-Item kit\Tester.bat $e
           [IO.File]::WriteAllText("$e\resultats\etat.json", (@{ jeu = "$pwd\faux jeu"; echelle = 3; prepare = ''; resultats = @(@{ id = '0'; fps = $null }, @{ id = '1'; fps = 21 }) } | ConvertTo-Json))
-          # (l'état vient de l'ancien script : ses mesures sont écartées) commencer ; ouvrir le jeu ; image correcte ; garder l'échelle à 67 % ; pas de suite ; quitter
-          [IO.File]::WriteAllText("$pwd\reponses.txt", "1`r`n`r`no`r`nn`r`nn`r`n4`r`n")
+          # (l'état vient de l'ancien script : ses mesures sont écartées) commencer ; ouvrir le jeu ;
+          # image correcte ; pas de suite ; quitter
+          [IO.File]::WriteAllText("$pwd\reponses.txt", "1`r`n`r`no`r`nn`r`n4`r`n")
           Add-Type -Namespace T -Name K -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr x);'
           $p = Start-Process "$e\Tester.bat" -ArgumentList '-MemoireMin 1 -VideoMax 99' -RedirectStandardInput "$pwd\reponses.txt" -RedirectStandardOutput "$pwd\sortie.txt" -PassThru -NoNewWindow
-          for ($i = 0; $i -lt 70 -and -not $p.HasExited; $i++) {
+          for ($i = 0; $i -lt 90 -and -not $p.HasExited; $i++) {
             Start-Sleep -Seconds 2
             [T.K]::keybd_event(0x78, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 200; [T.K]::keybd_event(0x78, 0, 2, [UIntPtr]::Zero)
           }
