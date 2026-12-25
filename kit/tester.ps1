@@ -393,7 +393,7 @@ function Bilan {
         $image = if (-not $r.fps) { "pas de mesure : $(Raison $r.code)" } elseif ($r.sansEffet) { 'réglage refusé par la carte' } elseif ($r.image) { 'oui' } else { 'non' }
         $l += "| $($t.id). $($t.nom) | $(& $n $r.fps) | $e | $(& $n $r.bas1 'N0') | $(& $n $r.saccades 'N0') | $(& $n $r.gpu 'N0') | $(& $n $r.vram) | $(& $n $r.autres 'N0') | $(& $n $r.marche) / $(& $n $r.marcheBas1 'N0') | $image |"
     }
-    $m = Valable @($Tests | Where-Object { $_.id -eq 'M' })[0]
+    $m = Valable ($Tests | Where-Object { $_.id -eq 'M' })
     if ($m) { $l += @('', 'Réglages gardés :', '', '```') + $(if (@($m.lignes).Count) { @($m.lignes) } else { 'aucun' }) + '```' }
     $f = Join-Path $Res 'resultats.md'
     Ecrire $f $l
