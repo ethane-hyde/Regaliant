@@ -105,11 +105,12 @@ function Installer {
 }
 function Regler($version, $lignes) {
     Copy-Item -Force (Join-Path $Kit "$version\regaliant.exe") $Exe
-    # Le préréglage Low (l'échelle de rendu à part), 1080p plein écran, sans limite, overlay complet.
+    # Le préréglage Low (l'échelle de rendu à part), 1080p plein écran, overlay complet. La limite est à
+    # 60 : dans les premières versions, les vidéos du début défilent trop vite sans elle. La touche F9 la retire.
     Ecrire (Join-Path $User 'pcsettings.txt') @(
         'Setting_PC_WindowMode = 2', "Setting_PC_RenderScale = $($Etat.echelle)", 'Setting_PC_GeometryDetail = 1',
         'Setting_PC_ShadowDistance = 3', 'Setting_PC_TextureFiltering = 0', 'Setting_PC_TextureDetail = 2',
-        'Setting_PC_FrameRateLimit = 2', 'Setting_PC_PerfOverlay = 2')
+        'Setting_PC_FrameRateLimit = 1', 'Setting_PC_PerfOverlay = 2')
     Ecrire (Join-Path $User 'display.txt') @('monitor=', 'resolution=1920x1080', 'refresh=0')
     Ecrire (Join-Path $User 'diagnostics.txt') (@('# Écrit par le kit de test') + $lignes)
 }
@@ -307,6 +308,7 @@ function Tester($t, $lignes) {
             $journal = Dernier-Journal $debut.AddSeconds(-2)
             if (-not $journal) { throw "Le journal du jeu est introuvable dans $User\logs." }
             Bip 1
+            [IO.File]::AppendAllText($commandes, "pcset Setting_PC_FrameRateLimit 2`n")
             Attendre-Compilation $p $journal
             $fixe = Mesurer $p $journal $commandes $Calme
             if ($fixe) { Capturer $p $journal $commandes $t.id; Bip 2 }
@@ -391,7 +393,7 @@ function Bilan {
         $image = if (-not $r.fps) { "pas de mesure : $(Raison $r.code)" } elseif ($r.sansEffet) { 'réglage refusé par la carte' } elseif ($r.image) { 'oui' } else { 'non' }
         $l += "| $($t.id). $($t.nom) | $(& $n $r.fps) | $e | $(& $n $r.bas1 'N0') | $(& $n $r.saccades 'N0') | $(& $n $r.gpu 'N0') | $(& $n $r.vram) | $(& $n $r.autres 'N0') | $(& $n $r.marche) / $(& $n $r.marcheBas1 'N0') | $image |"
     }
-    $m = Resultat 'M'
+    $m = Valable @($Tests | Where-Object { $_.id -eq 'M' })[0]
     if ($m) { $l += @('', 'Réglages gardés :', '', '```') + $(if (@($m.lignes).Count) { @($m.lignes) } else { 'aucun' }) + '```' }
     $f = Join-Path $Res 'resultats.md'
     Ecrire $f $l
