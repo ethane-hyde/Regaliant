@@ -53,7 +53,7 @@ function Nombre($s) { [double]::Parse($s, $Inv) }
 
 # --- L'état, gardé après chaque test : le script reprend où il s'est arrêté.
 # (kit : les mesures d'un script plus ancien ne se comparent pas à celles-ci et sont refaites.)
-$Etat = @{ kit = 2; jeu = ''; echelle = 3; prepare = ''; resultats = @() }
+$Etat = @{ kit = 3; jeu = ''; echelle = 3; prepare = ''; resultats = @() }
 function Garder {
     # Écrit à côté puis remplacé : une coupure au mauvais moment ne perd pas les mesures.
     [IO.File]::WriteAllText("$FichierEtat.new", ($Etat | ConvertTo-Json -Depth 6), $SansBom)
@@ -369,18 +369,17 @@ function Part-Bleu($jpg) {
         if ($rv) { $b / $rv } else { 0 }
     } finally { $i.Dispose() }
 }
-# Les deux dessins qui perdent le bleu sont assemblés par le pilote à partir de morceaux préparés : ici
-# ils sont compilés d'un bloc (DS_NATIVE_GPL=0). Les morceaux de calcul déjà préparés servent encore.
+# (Avec les réglages de référence : le programme évite lui-même la perte du bleu sur les cartes AMD. Les
+# images intermédiaires ne sont écrites que s'il manque encore.)
 function Diagnostiquer {
-    Dire "`n=== Essai contre la teinte jaune ===" Green
-    if (-not $Etat.prepare) { Regler 'v1' @(); Preparer 'v1' @() }
-    Regler 'v1' @('DS_NATIVE_GPL=0')
+    Dire "`n=== Vérification des couleurs ===" Green
+    Regler 'v1' @()
+    Preparer 'v1' @()
     Verifier-PC
     if (-not $Auto) {
         Dire "Le jeu va s'ouvrir :"
-        Dire "  1. Charge ta sauvegarde et place-toi à un endroit où la teinte jaune se voit bien."
-        Dire "  2. Attends que les saccades se calment, puis appuie sur F9 et ne bouge plus jusqu'aux deux bips, une à six minutes plus tard."
-        Dire "Le jeu va beaucoup saccader les premières minutes : ses dessins se compilent en route, seulement pour cet essai."
+        Dire "  1. Charge ta sauvegarde et place-toi à un endroit où la teinte jaune se voyait bien."
+        Dire "  2. Appuie sur F9 et ne bouge plus jusqu'aux deux bips, une à six minutes plus tard."
         Dire "Si la teinte est encore là, l'image se figera puis changera d'aspect : c'est voulu. Le jeu se ferme tout seul."
         Read-Host "Appuie sur Entrée pour l'ouvrir" | Out-Null
     }
@@ -438,7 +437,7 @@ function Diagnostiquer {
     }
     if ($null -ne $bleu) {
         [IO.File]::WriteAllText((Join-Path $d 'bleu.txt'), $bleu.ToString('0.000', $Inv), $SansBom)
-        if ($bleu -ge 0.2) { Dire "Le bleu est revenu : la cause est trouvée." Green } else { Dire "La teinte est encore là." Yellow }
+        if ($bleu -ge 0.2) { Dire "Le bleu est revenu : la correction marche." Green } else { Dire "La teinte est encore là." Yellow }
     }
     if (-not $fait) { Dire "Le jeu s'est fermé avant la fin du diagnostic ($(Raison $p.ExitCode))." Yellow }
     $zip = Join-Path $Kit 'teinte.zip'
@@ -600,7 +599,7 @@ try {
     Installer
     if ($Auto) { if ($Teinte) { Diagnostiquer } else { Enchainer }; exit 0 }
     while ($true) {
-        Dire "`n1. $(if (@($Etat.resultats).Count) { 'Continuer les tests' } else { 'Commencer les tests' })`n2. Refaire un test`n3. Jouer (avec les meilleurs réglages une fois les tests finis)`n4. Quitter`n5. Essayer une correction de la teinte jaune"
+        Dire "`n1. $(if (@($Etat.resultats).Count) { 'Continuer les tests' } else { 'Commencer les tests' })`n2. Refaire un test`n3. Jouer (avec les meilleurs réglages une fois les tests finis)`n4. Quitter`n5. Vérifier les couleurs (teinte jaune)"
         switch ((Read-Host 'Ton choix').Trim()) {
             '1' { Enchainer }
             '2' {
