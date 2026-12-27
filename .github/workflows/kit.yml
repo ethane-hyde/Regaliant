@@ -15,9 +15,9 @@ jobs:
       - uses: actions/checkout@v4
         with: { sparse-checkout: kit, path: src }
       - uses: actions/download-artifact@v4
-        with: { name: regaliant-amd-tuning, path: v1, run-id: 52119089487, github-token: '${{ github.token }}' }
+        with: { name: regaliant-amd-tuning, path: v1, run-id: 52146469939, github-token: '${{ github.token }}' }
       - uses: actions/download-artifact@v4
-        with: { name: regaliant-amd-tuning, path: v2, run-id: 52119091727, github-token: '${{ github.token }}' }
+        with: { name: regaliant-amd-tuning, path: v2, run-id: 52146468751, github-token: '${{ github.token }}' }
       - name: Réunir
         shell: powershell
         run: |
@@ -76,6 +76,10 @@ jobs:
           Verifier 'couleurs' ((Test-Path t\teinte\normal.jpg) -and (Test-Path t\teinte\sans-taa.jpg) -and [IO.File]::ReadAllText("$pwd\t\teinte\bleu.txt") -eq '0.000')
           Add-Type -TypeDefinition ([regex]::Match([IO.File]::ReadAllText($lent), "(?s)CodeReduire = @'\r?\n(.*?)\r?\n'@").Groups[1].Value)
           'ok : réduction des images compilée'
+          powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $lent -Auto -EnDirect -Jeu "$pwd\faux jeu" -Court 1 -Repos 1 -Compilation 6
+          if ($LASTEXITCODE) { throw "la comparaison en direct a fini par $LASTEXITCODE" }
+          Get-Content -Encoding UTF8 "$pwd\couleurs\resultats\direct.md"
+          Verifier 'comparaison en direct' (@(Get-Content -Encoding UTF8 "$pwd\couleurs\resultats\direct.md" | Where-Object { $_ -like '*0 % ; 0 %*' }).Count -eq 10)
           # Reprise : on enlève un résultat, seul ce test est refait.
           $avant = @(Get-Content "$e\jeu\appels.txt").Count
           $s.resultats = @($s.resultats | Where-Object { $_.id -ne '3' })

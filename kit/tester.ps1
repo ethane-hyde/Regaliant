@@ -1,7 +1,7 @@
 ﻿# Installe et enchaîne les tests de Regaliant sur la RX 6700S : réglages, préparation des shaders,
 # lancement, mesure, comparaison. Tout reste dans le dossier du kit (Regaliant en mode portable).
 # -Auto : sans question ni touche, pour l'essai du script lui-même.
-param([switch]$Auto, [switch]$Teinte, [string]$Jeu, [int]$Duree = 60, [int]$Calme = 10, [int]$Compilation = 300, [double]$MemoireMin = 12, [double]$VideoMax = 1)
+param([switch]$Auto, [switch]$Teinte, [switch]$EnDirect, [string]$Jeu, [int]$Duree = 60, [int]$Calme = 10, [int]$Compilation = 300, [int]$Court = 10, [int]$Repos = 3, [int]$Tours = 2, [double]$MemoireMin = 12, [double]$VideoMax = 1)
 
 $ErrorActionPreference = 'Stop'
 $Kit = Split-Path -Parent $PSScriptRoot
@@ -514,6 +514,108 @@ function Tester($t, $lignes) {
     if ($fixe.autres -gt 60) { Dire "D'autres programmes ont occupé le processeur à $($fixe.autres) % d'un cœur pendant la mesure, ce qui la fausse." Yellow }
 }
 
+# --- La comparaison en direct : le jeu reste ouvert au même endroit et chaque réglage est mis puis retiré,
+# entre deux mesures sans lui. D'un lancement à l'autre, la place de la caméra et la chaleur de la carte
+# changent plus les fps (10 % vus) que la plupart des réglages.
+$Direct = @(
+    @{ nom = "Image montrée dès qu'elle est prête"; avant = @('tune flip_grid 0'); apres = @('tune flip_grid 1') }
+    @{ nom = 'Tri des triangles coupé'; avant = @('convar doIndexBufferCulling 0'); apres = @('convar doIndexBufferCulling title') }
+    @{ nom = 'Sans ombres de contact'; avant = @('convar r_contactShadowsEnabled 0'); apres = @('convar r_contactShadowsEnabled title') }
+    @{ nom = "Sans reflets d'écran"; avant = @('convar r_ssrMaxIterations 0'); apres = @('convar r_ssrMaxIterations title') }
+    @{ nom = 'Sans relief des surfaces'; avant = @('convar r_virtualGeometryDisplacement_Enable 0'); apres = @('convar r_virtualGeometryDisplacement_Enable title') }
+    @{ nom = 'Sans vent'; avant = @('convar r_windSimEnable 0'); apres = @('convar r_windSimEnable title') }
+    @{ nom = 'Ombres simplifiées'; avant = @('convar r_forceShadowLOD 3'); apres = @('convar r_forceShadowLOD title') }
+    @{ nom = 'Objets lointains effacés plus tôt'; avant = @('convar r_ModelFadeOutOverrideEnable 1', 'convar r_ModelFadeOutStartOverride 200'); apres = @('convar r_ModelFadeOutOverrideEnable title', 'convar r_ModelFadeOutStartOverride title') }
+    @{ nom = 'Sans halo'; avant = @('convar r_bloomEnable 0'); apres = @('convar r_bloomEnable title') }
+    @{ nom = 'Rendu à 50 %'; avant = @('pcset Setting_PC_RenderScale 1'); apres = @('pcset Setting_PC_RenderScale {0}') }
+)
+function Mesure-Courte($p, $journal, $commandes, $secondes) {
+    Start-Sleep -Seconds $Repos
+    $position = (Get-Item $journal).Length
+    [IO.File]::AppendAllText($commandes, "frametimes`n")
+    for ($t = 0; $t -lt $secondes -and -not $p.HasExited; $t++) { Start-Sleep -Seconds 1 }
+    if ($p.HasExited) { return $null }
+    [IO.File]::AppendAllText($commandes, "frametimes`n")
+    foreach ($essai in 1..40) {
+        Start-Sleep -Milliseconds 250
+        $temps = [regex]::Matches((Lire-Journal $journal $position), 'frame times at flip \d+: (.*)\n')
+        if ($temps.Count -ge 2) { break }
+    }
+    if ($temps.Count -lt 2) { return $null }
+    $l = $temps[$temps.Count - 1].Groups[1].Value
+    $fps = [regex]::Match($l, '([\d.]+) flips/s'); $gpu = [regex]::Match($l, 'ours GPU 3D (\d+)%')
+    if (-not $fps.Success) { return $null }
+    @{ fps = Nombre $fps.Groups[1].Value; gpu = if ($gpu.Success) { Nombre $gpu.Groups[1].Value } else { $null } }
+}
+function Comparer {
+    Dire "`n=== Comparaison en direct ===" Green
+    Attendre-Secteur
+    Regler 'v1' @()
+    Preparer 'v1' @()
+    Verifier-PC
+    $minutes = [Math]::Ceiling(((2 * $Direct.Count + 2) * $Tours) * ($Court + $Repos + 1) / 60)
+    if (-not $Auto) {
+        Dire "Le jeu va s'ouvrir :"
+        Dire "  1. Charge ta sauvegarde et place-toi à ton endroit habituel, sans ennemi à portée."
+        Dire "  2. Appuie sur F9 et ne touche plus à rien jusqu'aux deux bips, environ $($minutes + 3) minutes plus tard."
+        Dire "L'aspect de l'image va changer par moments, c'est voulu. Le jeu se ferme ensuite tout seul."
+        Read-Host "Appuie sur Entrée pour l'ouvrir" | Out-Null
+    }
+    $commandes = Join-Path $User 'commandes.txt'
+    [IO.File]::WriteAllText($commandes, '')
+    $debut = Get-Date
+    $p = Lancer "--control `"$commandes`""
+    $ecarts = @{}; $gpus = @{}; $references = @(); $refGpu = @(); $avecAttente = @()
+    if (Attendre-Touche $p) {
+        $journal = Dernier-Journal $debut.AddSeconds(-2)
+        if (-not $journal) { throw "Le journal du jeu est introuvable dans $User\logs." }
+        Bip 1
+        $envoyer = { param($c) foreach ($x in $c) { [IO.File]::AppendAllText($commandes, ($x -f $Etat.echelle) + "`n") } }
+        & $envoyer 'pcset Setting_PC_FrameRateLimit 2'
+        Attendre-Compilation $p $journal
+        $a = Mesure-Courte $p $journal $commandes $Court
+        :tours foreach ($tour in 1..$Tours) {
+            foreach ($d in $Direct) {
+                # (L'attente de l'écran arrondit la durée de chaque image et cacherait les petits gains : les
+                # réglages suivant le premier se comparent sans elle.)
+                if ($d -eq $Direct[1]) { & $envoyer $Direct[0].avant; $a = Mesure-Courte $p $journal $commandes $Court }
+                if ($d -eq $Direct[0] -and $tour -gt 1) { & $envoyer $d.apres; $a = Mesure-Courte $p $journal $commandes $Court }
+                if (-not $a) { break tours }
+                if ($d -eq $Direct[0]) { $avecAttente += $a.fps } else { $references += $a.fps; $refGpu += $a.gpu }
+                & $envoyer $d.avant
+                $b = Mesure-Courte $p $journal $commandes $Court
+                & $envoyer $d.apres
+                $c = Mesure-Courte $p $journal $commandes $Court
+                if ($b -and $c) {
+                    $ecarts[$d.nom] = @($ecarts[$d.nom] | Where-Object { $null -ne $_ }) + (100 * ($b.fps / (($a.fps + $c.fps) / 2) - 1))
+                    $gpus[$d.nom] = $b.gpu
+                    Write-Progress 'Comparaison en direct' -Status "tour $tour sur $Tours : $($d.nom)"
+                }
+                $a = $c
+            }
+        }
+        Write-Progress 'Comparaison en direct' -Completed
+        Bip 2
+        if (-not $p.HasExited) { [IO.File]::AppendAllText($commandes, "native gpuprofile`n"); Start-Sleep -Seconds 3 }
+    }
+    Fermer-Jeu $p $commandes
+    Sauver-Journal 'direct' (Dernier-Journal $debut.AddSeconds(-2))
+    if (-not $references.Count) { Dire "Aucune mesure : le jeu a été fermé avant la fin, ou F9 n'a pas été pressé ($(Raison $p.ExitCode))." Yellow; Archiver; return }
+    $fr = [Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+    $n = @($references).Count
+    $l = @('# Comparaison en direct', '', "Référence, image montrée dès qu'elle est prête : $((($references | Measure-Object -Average).Average).ToString('N1', $fr)) fps, de $((($references | Measure-Object -Minimum).Minimum).ToString('N1', $fr)) à $((($references | Measure-Object -Maximum).Maximum).ToString('N1', $fr)) sur $n mesures de $Court s, GPU $((($refGpu | Measure-Object -Average).Average).ToString('N0', $fr)) %. Avec l'attente de l'écran, comme d'habitude : $((($avecAttente | Measure-Object -Average).Average).ToString('N1', $fr)) fps.", '',
+        '| Réglage | écart de fps à chaque tour | GPU % |', '|---|---|---|')
+    foreach ($d in $Direct) {
+        if (-not $ecarts[$d.nom]) { continue }
+        $l += "| $($d.nom) | $((@($ecarts[$d.nom]) | ForEach-Object { $_.ToString('+0.0;-0.0;0', $fr) + ' %' }) -join ' ; ') | $($gpus[$d.nom]) |"
+    }
+    Ecrire (Join-Path $Res 'direct.md') $l
+    Dire ''
+    $l | Select-Object -Skip 2 | ForEach-Object { Dire $_ White }
+    if ($p.ExitCode -ne 0) { Dire "Le jeu s'est arrêté avant la fin ($(Raison $p.ExitCode))." Yellow }
+    Archiver
+}
+
 # --- Le choix : un réglage est gardé avec une image correcte, au moins 2 % de fps en plus et un 1% low
 # qui ne perd pas plus de 5 %.
 function Pareil($a, $b) { (@($a | Where-Object { $_ }) -join ';') -eq (@($b | Where-Object { $_ }) -join ';') }
@@ -534,6 +636,13 @@ function Lignes-Test($t) {
 }
 function Reference($t) { if ($t.ref -eq 'base') { Base } elseif ($t.ref) { Resultat $t.ref } }
 
+function Archiver {
+    $zip = Join-Path $Kit 'resultats.zip'
+    Remove-Item -Force $zip -ErrorAction SilentlyContinue
+    # (Sans etat.json : il contient le chemin du jeu.)
+    Compress-Archive -Path @('resultats.md', 'direct.md', 'journaux' | ForEach-Object { Join-Path $Res $_ } | Where-Object { Test-Path $_ }) -DestinationPath $zip
+    Dire "`nÀ envoyer dans la conversation : $zip" Cyan
+}
 function Bilan {
     $n = { param($x, $f = 'N1') if ($null -eq $x) { '-' } else { ([double]$x).ToString($f, [Globalization.CultureInfo]::GetCultureInfo('fr-FR')) } }
     $carte = (Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) (pilote $($_.DriverVersion))" }) -join ', '
@@ -553,13 +662,9 @@ function Bilan {
     if ($m) { $l += @('', 'Réglages gardés :', '', '```') + $(if (@($m.lignes).Count) { @($m.lignes) } else { 'aucun' }) + '```' }
     $f = Join-Path $Res 'resultats.md'
     Ecrire $f $l
-    $zip = Join-Path $Kit 'resultats.zip'
-    Remove-Item -Force $zip -ErrorAction SilentlyContinue
-    # (Sans etat.json : il contient le chemin du jeu.)
-    Compress-Archive -Path @($f, (Join-Path $Res 'journaux') | Where-Object { Test-Path $_ }) -DestinationPath $zip
     Dire ''
     $l | Select-Object -Skip 6 | ForEach-Object { Dire $_ White }
-    Dire "`nÀ envoyer dans la conversation : $zip" Cyan
+    Archiver
 }
 
 function Enchainer {
@@ -588,7 +693,13 @@ function Jouer {
     Regler $version @($r.lignes)
     Preparer $version @($r.lignes)
     Dire "Jeu ouvert avec les réglages du test $($r.id)."
+    $debut = Get-Date
     (Lancer '').WaitForExit()
+    # Les trois derniers journaux de jeu, pour comparer les saccades d'une partie à la suivante.
+    $d = Join-Path $Res 'journaux'
+    foreach ($i in 2, 1) { $a = Join-Path $d "jouer-$i.log"; if (Test-Path $a) { Move-Item -Force $a (Join-Path $d "jouer-$($i + 1).log") } }
+    Sauver-Journal 'jouer-1' (Dernier-Journal $debut.AddSeconds(-2))
+    Archiver
 }
 
 try {
@@ -597,9 +708,9 @@ try {
     New-Item -ItemType Directory -Force $Res | Out-Null
     Lire-Etat
     Installer
-    if ($Auto) { if ($Teinte) { Diagnostiquer } else { Enchainer }; exit 0 }
+    if ($Auto) { if ($Teinte) { Diagnostiquer } elseif ($EnDirect) { Comparer } else { Enchainer }; exit 0 }
     while ($true) {
-        Dire "`n1. $(if (@($Etat.resultats).Count) { 'Continuer les tests' } else { 'Commencer les tests' })`n2. Refaire un test`n3. Jouer (avec les meilleurs réglages une fois les tests finis)`n4. Quitter`n5. Vérifier les couleurs (teinte jaune)"
+        Dire "`n1. $(if (@($Etat.resultats).Count) { 'Continuer les tests' } else { 'Commencer les tests' })`n2. Refaire un test`n3. Jouer (avec les meilleurs réglages une fois les tests finis)`n4. Quitter`n5. Vérifier les couleurs (teinte jaune)`n6. Comparer les réglages en direct"
         switch ((Read-Host 'Ton choix').Trim()) {
             '1' { Enchainer }
             '2' {
@@ -610,6 +721,7 @@ try {
             '3' { Jouer }
             '4' { exit 0 }
             '5' { Diagnostiquer }
+            '6' { Comparer }
         }
     }
 } catch {
