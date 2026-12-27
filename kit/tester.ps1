@@ -358,16 +358,30 @@ namespace Kit {
     }
 }
 '@
+# La part de bleu dans la scène, loin de l'interface : autour de 1 dans une image normale, presque 0 avec la teinte.
+function Part-Bleu($jpg) {
+    $i = New-Object Drawing.Bitmap $jpg
+    try {
+        $rv = 0; $b = 0
+        for ($y = [int]($i.Height * 0.1); $y -lt $i.Height * 0.65; $y += 12) {
+            for ($x = [int]($i.Width * 0.3); $x -lt $i.Width * 0.85; $x += 12) { $c = $i.GetPixel($x, $y); $rv += ($c.R + $c.G) / 2; $b += $c.B }
+        }
+        if ($rv) { $b / $rv } else { 0 }
+    } finally { $i.Dispose() }
+}
+# Les deux dessins qui perdent le bleu sont assemblés par le pilote à partir de morceaux préparés : ici
+# ils sont compilés d'un bloc (DS_NATIVE_GPL=0). Les morceaux de calcul déjà préparés servent encore.
 function Diagnostiquer {
-    Dire "`n=== Diagnostic de la teinte ===" Green
-    Regler 'v1' @()
-    Preparer 'v1' @()
+    Dire "`n=== Essai contre la teinte jaune ===" Green
+    if (-not $Etat.prepare) { Regler 'v1' @(); Preparer 'v1' @() }
+    Regler 'v1' @('DS_NATIVE_GPL=0')
     Verifier-PC
     if (-not $Auto) {
         Dire "Le jeu va s'ouvrir :"
         Dire "  1. Charge ta sauvegarde et place-toi à un endroit où la teinte jaune se voit bien."
-        Dire "  2. Appuie sur F9 et ne bouge plus jusqu'aux deux bips, une à trois minutes plus tard."
-        Dire "L'image va se figer puis changer plusieurs fois d'aspect : c'est voulu. Le jeu se ferme ensuite tout seul."
+        Dire "  2. Attends que les saccades se calment, puis appuie sur F9 et ne bouge plus jusqu'aux deux bips, une à six minutes plus tard."
+        Dire "Le jeu va beaucoup saccader les premières minutes : ses dessins se compilent en route, seulement pour cet essai."
+        Dire "Si la teinte est encore là, l'image se figera puis changera d'aspect : c'est voulu. Le jeu se ferme tout seul."
         Read-Host "Appuie sur Entrée pour l'ouvrir" | Out-Null
     }
     $d = Join-Path $Res 'teinte'
@@ -377,31 +391,36 @@ function Diagnostiquer {
     [IO.File]::WriteAllText($commandes, '')
     $debut = Get-Date
     $p = Lancer "--control `"$commandes`""
-    $images = $null; $fait = $false
+    $images = $null; $fait = $false; $bleu = $null
     if (Attendre-Touche $p) {
         $journal = Dernier-Journal $debut.AddSeconds(-2)
         if (-not $journal) { throw "Le journal du jeu est introuvable dans $User\logs." }
         Bip 1
         $envoyer = { param($c) [IO.File]::AppendAllText($commandes, "$c`n") }
+        Attendre-Compilation $p $journal
         Capturer $p $journal $commandes 'normal' $d
-        $position = (Get-Item $journal).Length
-        & $envoyer 'native dumpframe'
-        for ($n = 0; $n -lt 240 -and -not $p.HasExited -and -not $images; $n++) {
-            Start-Sleep -Seconds 1
-            $m = [regex]::Match((Lire-Journal $journal $position), 'frame dump at flip (\d+): \d+ images')
-            if ($m.Success) { $images = Join-Path (Split-Path $journal) "frame-$($m.Groups[1].Value)" }
-        }
-        # Trois essais en direct : sans l'effet de halo, sans l'anticrénelage temporel, puis après avoir
-        # vidé les images qui passent d'une frame à la suivante.
-        foreach ($essai in @(
-                @{ nom = 'sans-halo'; avant = 'convar r_bloomEnable 0'; apres = 'convar r_bloomEnable title' }
-                @{ nom = 'sans-taa'; avant = 'convar r_aaMethod 0'; apres = 'convar r_aaMethod title' }
-                @{ nom = 'historique-vide'; avant = 'native clearimage 1288x724x1+2560x1440x1+108x61x72+214x120x72'; apres = $null })) {
-            if ($p.HasExited) { break }
-            & $envoyer $essai.avant
-            Start-Sleep -Seconds 4
-            Capturer $p $journal $commandes $essai.nom $d
-            if ($essai.apres) { & $envoyer $essai.apres; Start-Sleep -Seconds 2 }
+        $jpg = Join-Path $d 'normal.jpg'
+        if (Test-Path $jpg) { $bleu = Part-Bleu $jpg }
+        if ($null -eq $bleu -or $bleu -lt 0.2) {
+            $position = (Get-Item $journal).Length
+            & $envoyer 'native dumpframe'
+            for ($n = 0; $n -lt 240 -and -not $p.HasExited -and -not $images; $n++) {
+                Start-Sleep -Seconds 1
+                $m = [regex]::Match((Lire-Journal $journal $position), 'frame dump at flip (\d+): \d+ images')
+                if ($m.Success) { $images = Join-Path (Split-Path $journal) "frame-$($m.Groups[1].Value)" }
+            }
+            # Trois essais en direct : sans l'effet de halo, sans l'anticrénelage temporel, puis après avoir
+            # vidé les images qui passent d'une frame à la suivante.
+            foreach ($essai in @(
+                    @{ nom = 'sans-halo'; avant = 'convar r_bloomEnable 0'; apres = 'convar r_bloomEnable title' }
+                    @{ nom = 'sans-taa'; avant = 'convar r_aaMethod 0'; apres = 'convar r_aaMethod title' }
+                    @{ nom = 'historique-vide'; avant = 'native clearimage 1288x724x1+2560x1440x1+108x61x72+214x120x72'; apres = $null })) {
+                if ($p.HasExited) { break }
+                & $envoyer $essai.avant
+                Start-Sleep -Seconds 4
+                Capturer $p $journal $commandes $essai.nom $d
+                if ($essai.apres) { & $envoyer $essai.apres; Start-Sleep -Seconds 2 }
+            }
         }
         $fait = -not $p.HasExited
         Bip 2
@@ -416,7 +435,11 @@ function Diagnostiquer {
         foreach ($x in 'images.txt', 'programs.txt') { if (Test-Path (Join-Path $images $x)) { Copy-Item (Join-Path $images $x) $d } }
         Remove-Item -Recurse -Force $images  # plusieurs Go, écrits par ce diagnostic
         Dire "$n images gardées."
-    } else { Dire "Le jeu n'a pas écrit ses images intermédiaires : le reste du diagnostic sera utile quand même." Yellow }
+    }
+    if ($null -ne $bleu) {
+        [IO.File]::WriteAllText((Join-Path $d 'bleu.txt'), $bleu.ToString('0.000', $Inv), $SansBom)
+        if ($bleu -ge 0.2) { Dire "Le bleu est revenu : la cause est trouvée." Green } else { Dire "La teinte est encore là." Yellow }
+    }
     if (-not $fait) { Dire "Le jeu s'est fermé avant la fin du diagnostic ($(Raison $p.ExitCode))." Yellow }
     $zip = Join-Path $Kit 'teinte.zip'
     Remove-Item -Force $zip -ErrorAction SilentlyContinue
@@ -577,7 +600,7 @@ try {
     Installer
     if ($Auto) { if ($Teinte) { Diagnostiquer } else { Enchainer }; exit 0 }
     while ($true) {
-        Dire "`n1. $(if (@($Etat.resultats).Count) { 'Continuer les tests' } else { 'Commencer les tests' })`n2. Refaire un test`n3. Jouer (avec les meilleurs réglages une fois les tests finis)`n4. Quitter`n5. Chercher la cause de la teinte jaune"
+        Dire "`n1. $(if (@($Etat.resultats).Count) { 'Continuer les tests' } else { 'Commencer les tests' })`n2. Refaire un test`n3. Jouer (avec les meilleurs réglages une fois les tests finis)`n4. Quitter`n5. Essayer une correction de la teinte jaune"
         switch ((Read-Host 'Ton choix').Trim()) {
             '1' { Enchainer }
             '2' {
