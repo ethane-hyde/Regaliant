@@ -275,6 +275,15 @@ fn topology_of(class: u8) -> vk::PrimitiveTopology {
     }
 }
 
+/// Whether pipelines linked on AMD's driver go through the pipeline store (`DS_NATIVE_LINK_STORE=0`:
+/// linked anew each session, as elsewhere, where a link takes under a millisecond). There a link
+/// compiles: 65 to 370 ms of a worker's time, the draw waiting for it, and the same pairs again in
+/// every session (an RX 6700S, driver 26.5.2: 7 to 21 s of such waits in a few minutes of play).
+fn link_store() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LINK_STORE").ok().as_deref() != Some("0"))
+}
+
 /// The colour targets' blend states `d` bakes (CB_BLENDn_CONTROL and the write masks).
 fn blend_states(d: &GfxDesc) -> Vec<vk::PipelineColorBlendAttachmentState> {
     let n = d.colors.iter().rposition(|&f| f != vk::Format::UNDEFINED).map(|i| i + 1).unwrap_or(0);
@@ -382,6 +391,8 @@ pub struct GfxLibs {
     link_ns: std::sync::atomic::AtomicU64,
     link_max_ns: std::sync::atomic::AtomicU64,
     refused: std::sync::atomic::AtomicU64,
+    /// Slow links logged.
+    slow_said: std::sync::atomic::AtomicU64,
     notes: std::sync::Mutex<Vec<String>>,
     /// AMD's driver reads a library's shader modules again as a pipeline is linked from it, on a
     /// thread of its own too (26.10.2: freed as Vulkan allows, the first links crashed it at
@@ -442,6 +453,7 @@ impl GfxLibs {
             link_ns: Default::default(),
             link_max_ns: Default::default(),
             refused: Default::default(),
+            slow_said: Default::default(),
             notes: Default::default(),
             modules: keep_modules.then(Default::default),
         })
@@ -623,8 +635,10 @@ impl GfxLibs {
             let info = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::LIBRARY_KHR).vertex_input_state(&vis).input_assembly_state(&ia).dynamic_state(&dy).push_next(&mut lib);
             create_one(dev, vk::PipelineCache::null(), info).map_err(|e| format!("vertex input library: {e:?}"))
         })?;
+        let t_libs = std::time::Instant::now();
         let pr = self.vertex(f, vo, d.rect, d.depth_clamp, po.map_or(0, |p| p.in_mask))?;
         let fs = self.pixel(f, po)?;
+        let libs_ms = t_libs.elapsed().as_secs_f64() * 1e3;
         // (The fragment output: the targets' formats, blending and write masks.)
         let okey = {
             use std::hash::Hash;
@@ -655,11 +669,37 @@ impl GfxLibs {
         let mut li = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libs);
         let info = vk::GraphicsPipelineCreateInfo::default().layout(self.layout).push_next(&mut li);
         let t = std::time::Instant::now();
-        let r = create_one(dev, vk::PipelineCache::null(), info).map_err(|e| format!("link: {e:?}"));
+        let r = match f.store.as_ref().filter(|_| self.amd() && link_store()) {
+            Some(s) => {
+                let gs = d.rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, rect_out(vo.param_mask, po.map_or(0, |p| p.in_mask))));
+                let mut k = crate::store::Key::new(b"l1");
+                k.u64(Self::vertex_key(vo, gs.as_deref(), d.depth_clamp));
+                k.u64(Self::pixel_key(po));
+                k.u64(okey);
+                k.u64(d.topology_class as u64);
+                k.u64((rgb_writes() == RgbWrites::Blend) as u64);
+                s.make(dev, 'l', k.get(), &|cache, flags| {
+                    let mut i = info;
+                    i.flags = flags;
+                    create_one(dev, cache, i)
+                })
+                .map(|(p, _)| p)
+            }
+            None => create_one(dev, vk::PipelineCache::null(), info),
+        }
+        .map_err(|e| format!("link: {e:?}"));
         let ns = t.elapsed().as_nanos() as u64;
         self.links.fetch_add(1, Relaxed);
         self.link_ns.fetch_add(ns, Relaxed);
         self.link_max_ns.fetch_max(ns, Relaxed);
+        // (The slow ones in the log, by what took the time, the first 40.)
+        let link_ms = ns as f64 / 1e6;
+        if libs_ms + link_ms > 20.0 && self.slow_said.fetch_add(1, Relaxed) < 40 {
+            if let Some(log) = crate::gpu::LOG.get() {
+                let c = f.store.as_ref().map(|s| s.counts()).unwrap_or_default();
+                log(&format!("native exec: a slow link: the stages' libraries {libs_ms:.1} ms, the link {link_ms:.1} ms; the store so far: {} made from it, {} compiled, {} refused, {} written", c.0, c.1, c.2, c.3));
+            }
+        }
         r
     }
 
