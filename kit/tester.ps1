@@ -1,7 +1,7 @@
 ﻿# Installe et enchaîne les tests de Regaliant sur la RX 6700S : réglages, préparation des shaders,
 # lancement, mesure, comparaison. Tout reste dans le dossier du kit (Regaliant en mode portable).
 # -Auto : sans question ni touche, pour l'essai du script lui-même.
-param([switch]$Auto, [string]$Jeu, [int]$Duree = 60, [int]$Calme = 10, [int]$Compilation = 300, [double]$MemoireMin = 12, [double]$VideoMax = 1)
+param([switch]$Auto, [switch]$Teinte, [string]$Jeu, [int]$Duree = 60, [int]$Calme = 10, [int]$Compilation = 300, [double]$MemoireMin = 12, [double]$VideoMax = 1)
 
 $ErrorActionPreference = 'Stop'
 $Kit = Split-Path -Parent $PSScriptRoot
@@ -269,20 +269,159 @@ function Mesurer($p, $journal, $commandes, $calme) {
         vram = & $v 'ours GPU 3D \d+%, video memory ([\d.]+) GB'
     }
 }
-function Capturer($p, $journal, $commandes, $id) {
-    [IO.File]::AppendAllText($commandes, "shot image`n")
-    $png = Join-Path (Split-Path $journal) 'image-native.png'
+function Capturer($p, $journal, $commandes, $id, $d = (Join-Path $Res 'journaux')) {
+    [IO.File]::AppendAllText($commandes, "shot $id`n")
+    $png = Join-Path (Split-Path $journal) "$id-native.png"
     for ($n = 0; $n -lt 30 -and -not $p.HasExited -and -not (Test-Path $png); $n++) { Start-Sleep -Milliseconds 500 }
     if (-not (Test-Path $png)) { return }
     Start-Sleep -Seconds 3
     try {
         $i = [Drawing.Image]::FromFile($png)
         $petite = New-Object Drawing.Bitmap $i, 1920, ([int](1920 * $i.Height / $i.Width))
-        $d = Join-Path $Res 'journaux'
         New-Item -ItemType Directory -Force $d | Out-Null
-        $petite.Save((Join-Path $d "test-$id.jpg"), [Drawing.Imaging.ImageFormat]::Jpeg)
+        $petite.Save((Join-Path $d "$id.jpg"), [Drawing.Imaging.ImageFormat]::Jpeg)
         $petite.Dispose(); $i.Dispose()
     } catch { Dire "Capture d'écran impossible : $($_.Exception.Message)" Yellow }
+}
+function Fermer-Jeu($p, $commandes) {
+    if (-not $p.HasExited) {
+        # (Fermer la fenêtre laisse finir une sauvegarde en cours, « quit » non.)
+        $fenetre = Get-Process regaliant -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+        if (-not $fenetre -or -not $fenetre.CloseMainWindow() -or -not $p.WaitForExit(20000)) { [IO.File]::AppendAllText($commandes, "quit`n") }
+    }
+    if (-not $p.WaitForExit(60000)) { Dire "Le jeu ne se ferme pas. Ferme-le toi-même pour continuer." Yellow; $p.WaitForExit() }
+}
+
+# --- Le diagnostic de la teinte : le jeu écrit toutes les images intermédiaires d'une frame, dont ce
+# script ne garde qu'une réduction (un point sur quelques-uns, valeurs intactes) et le compte des
+# valeurs invalides par canal. L'étape où le bleu disparaît désigne le programme fautif.
+$CodeReduire = @'
+using System; using System.Collections.Generic; using System.IO; using System.Globalization; using System.Text.RegularExpressions;
+namespace Kit {
+    public static class Reduire {
+        static int Taille(string f) {
+            Match m = Regex.Match(f, @"_PACK(\d+)$");
+            if (m.Success) return int.Parse(m.Groups[1].Value) / 8;
+            if (f.Contains("BLOCK")) return 0;
+            int bits = 0;
+            foreach (Match c in Regex.Matches(f, @"[RGBAXDS](\d+)")) bits += int.Parse(c.Groups[1].Value);
+            return bits / 8;
+        }
+        static float Petit(uint v, int mantisse) {
+            uint e = v >> mantisse, m = v & ((1u << mantisse) - 1); double k = 1 << mantisse;
+            if (e == 31) return m == 0 ? float.PositiveInfinity : float.NaN;
+            return (float)(e == 0 ? m / k * Math.Pow(2, -14) : (1 + m / k) * Math.Pow(2, (int)e - 15));
+        }
+        static float Demi(byte[] b, int i) { uint h = BitConverter.ToUInt16(b, i); float v = Petit(h & 0x7FFF, 10); return (h & 0x8000) != 0 ? -v : v; }
+        static string Mesures(byte[] b, string f, int t) {
+            bool demi = f == "R16G16B16A16_SFLOAT", petit = f == "B10G11R11_UFLOAT_PACK32";
+            if (!demi && !petit) return "";
+            double[] somme = new double[3]; float[] max = new float[3]; long[] bons = new long[3], nan = new long[3], inf = new long[3], nul = new long[3];
+            for (int i = 0; i + t <= b.Length; i += t) {
+                uint w = petit ? BitConverter.ToUInt32(b, i) : 0;
+                for (int c = 0; c < 3; c++) {
+                    float v = demi ? Demi(b, i + 2 * c) : c == 2 ? Petit(w >> 22, 5) : Petit((w >> (11 * c)) & 0x7FF, 6);
+                    if (float.IsNaN(v)) nan[c]++; else if (float.IsInfinity(v)) inf[c]++;
+                    else { bons[c]++; somme[c] += v; if (v > max[c]) max[c] = v; if (v <= 0) nul[c]++; }
+                }
+            }
+            string s = "";
+            for (int c = 0; c < 3; c++) s += string.Format(CultureInfo.InvariantCulture, " | {0} moyenne {1:G5} max {2:G5} nuls {3} NaN {4} inf {5}", "RVB"[c], bons[c] > 0 ? somme[c] / bons[c] : 0, max[c], nul[c], nan[c], inf[c]);
+            return s;
+        }
+        public static int Dossier(string source, string cible) {
+            Directory.CreateDirectory(cible); var lignes = new List<string>(); int faits = 0;
+            string[] fichiers = Directory.GetFiles(source, "*.bin"); Array.Sort(fichiers, StringComparer.Ordinal);
+            foreach (string chemin in fichiers) {
+                string nom = Path.GetFileNameWithoutExtension(chemin);
+                Match m = Regex.Match(nom, @"^\d+-[0-9a-f]+-(\w+)-(\d+)x(\d+)x(\d+)$");
+                if (!m.Success) continue;
+                try {
+                    string f = m.Groups[1].Value; int l = int.Parse(m.Groups[2].Value), h = int.Parse(m.Groups[3].Value), t = Taille(f);
+                    if (t == 0) { lignes.Add(nom + " : format compressé"); continue; }
+                    byte[] b = File.ReadAllBytes(chemin);
+                    int couches = (int)(b.LongLength / ((long)l * h * t));
+                    if (couches == 0) { lignes.Add(nom + " : taille inattendue, " + b.Length); continue; }
+                    int pas = Math.Max(1, (Math.Max(l, h) + 159) / 160), l2 = (l + pas - 1) / pas, h2 = (h + pas - 1) / pas;
+                    int pc = Math.Max(1, (int)(((long)l2 * h2 * t * couches + 399999) / 400000)), c2 = (couches + pc - 1) / pc;
+                    byte[] r = new byte[l2 * h2 * t * c2]; int o = 0;
+                    for (int c = 0; c < couches; c += pc) for (int y = 0; y < h; y += pas) for (int x = 0; x < l; x += pas) {
+                        Buffer.BlockCopy(b, (int)((((long)c * h + y) * l + x) * t), r, o, t); o += t;
+                    }
+                    File.WriteAllBytes(Path.Combine(cible, nom + ".bin"), r);
+                    lignes.Add(string.Format("{0} : réduite {1}x{2}x{3}, {4} octets par point{5}", nom, l2, h2, c2, t, Mesures(b, f, t))); faits++;
+                } catch (Exception e) { lignes.Add(nom + " : " + e.Message); }
+            }
+            File.WriteAllLines(Path.Combine(cible, "mesures.txt"), lignes.ToArray());
+            return faits;
+        }
+    }
+}
+'@
+function Diagnostiquer {
+    Dire "`n=== Diagnostic de la teinte ===" Green
+    Regler 'v1' @()
+    Preparer 'v1' @()
+    Verifier-PC
+    if (-not $Auto) {
+        Dire "Le jeu va s'ouvrir :"
+        Dire "  1. Charge ta sauvegarde et place-toi à un endroit où la teinte jaune se voit bien."
+        Dire "  2. Appuie sur F9 et ne bouge plus jusqu'aux deux bips, une à trois minutes plus tard."
+        Dire "L'image va se figer puis changer plusieurs fois d'aspect : c'est voulu. Le jeu se ferme ensuite tout seul."
+        Read-Host "Appuie sur Entrée pour l'ouvrir" | Out-Null
+    }
+    $d = Join-Path $Res 'teinte'
+    if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+    New-Item -ItemType Directory -Force $d | Out-Null
+    $commandes = Join-Path $User 'commandes.txt'
+    [IO.File]::WriteAllText($commandes, '')
+    $debut = Get-Date
+    $p = Lancer "--control `"$commandes`""
+    $images = $null; $fait = $false
+    if (Attendre-Touche $p) {
+        $journal = Dernier-Journal $debut.AddSeconds(-2)
+        if (-not $journal) { throw "Le journal du jeu est introuvable dans $User\logs." }
+        Bip 1
+        $envoyer = { param($c) [IO.File]::AppendAllText($commandes, "$c`n") }
+        Capturer $p $journal $commandes 'normal' $d
+        $position = (Get-Item $journal).Length
+        & $envoyer 'native dumpframe'
+        for ($n = 0; $n -lt 240 -and -not $p.HasExited -and -not $images; $n++) {
+            Start-Sleep -Seconds 1
+            $m = [regex]::Match((Lire-Journal $journal $position), 'frame dump at flip (\d+): \d+ images')
+            if ($m.Success) { $images = Join-Path (Split-Path $journal) "frame-$($m.Groups[1].Value)" }
+        }
+        # Trois essais en direct : sans l'effet de halo, sans l'anticrénelage temporel, puis après avoir
+        # vidé les images qui passent d'une frame à la suivante.
+        foreach ($essai in @(
+                @{ nom = 'sans-halo'; avant = 'convar r_bloomEnable 0'; apres = 'convar r_bloomEnable title' }
+                @{ nom = 'sans-taa'; avant = 'convar r_aaMethod 0'; apres = 'convar r_aaMethod title' }
+                @{ nom = 'historique-vide'; avant = 'native clearimage 1288x724x1+2560x1440x1+108x61x72+214x120x72'; apres = $null })) {
+            if ($p.HasExited) { break }
+            & $envoyer $essai.avant
+            Start-Sleep -Seconds 4
+            Capturer $p $journal $commandes $essai.nom $d
+            if ($essai.apres) { & $envoyer $essai.apres; Start-Sleep -Seconds 2 }
+        }
+        $fait = -not $p.HasExited
+        Bip 2
+    }
+    Fermer-Jeu $p $commandes
+    $f = Dernier-Journal $debut.AddSeconds(-2)
+    if ($f) { [IO.File]::WriteAllText((Join-Path $d 'jeu.log'), (Lire-Journal $f), $SansBom) }
+    if ($images -and (Test-Path $images)) {
+        Dire "Réduction des images (une minute environ)..."
+        if (-not ('Kit.Reduire' -as [type])) { Add-Type -TypeDefinition $CodeReduire }
+        $n = [Kit.Reduire]::Dossier($images, (Join-Path $d 'images'))
+        foreach ($x in 'images.txt', 'programs.txt') { if (Test-Path (Join-Path $images $x)) { Copy-Item (Join-Path $images $x) $d } }
+        Remove-Item -Recurse -Force $images  # plusieurs Go, écrits par ce diagnostic
+        Dire "$n images gardées."
+    } else { Dire "Le jeu n'a pas écrit ses images intermédiaires : le reste du diagnostic sera utile quand même." Yellow }
+    if (-not $fait) { Dire "Le jeu s'est fermé avant la fin du diagnostic ($(Raison $p.ExitCode))." Yellow }
+    $zip = Join-Path $Kit 'teinte.zip'
+    Remove-Item -Force $zip -ErrorAction SilentlyContinue
+    Compress-Archive -Path $d -DestinationPath $zip
+    Dire ("`nÀ envoyer dans la conversation : {0} ({1:N0} Mo)" -f $zip, ((Get-Item $zip).Length / 1MB)) Cyan
 }
 function Tester($t, $lignes) {
     while ($true) {
@@ -311,7 +450,7 @@ function Tester($t, $lignes) {
             [IO.File]::AppendAllText($commandes, "pcset Setting_PC_FrameRateLimit 2`n")
             Attendre-Compilation $p $journal
             $fixe = Mesurer $p $journal $commandes $Calme
-            if ($fixe) { Capturer $p $journal $commandes $t.id; Bip 2 }
+            if ($fixe) { Capturer $p $journal $commandes "test-$($t.id)"; Bip 2 }
             if ($fixe -and $t.marche -and (Attendre-Touche $p)) {
                 Bip 1
                 $marche = Mesurer $p $journal $commandes 1
@@ -323,12 +462,7 @@ function Tester($t, $lignes) {
                 Start-Sleep -Seconds 4
             }
         }
-        if (-not $p.HasExited) {
-            # (Fermer la fenêtre laisse finir une sauvegarde en cours, « quit » non.)
-            $fenetre = Get-Process regaliant -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-            if (-not $fenetre -or -not $fenetre.CloseMainWindow() -or -not $p.WaitForExit(20000)) { [IO.File]::AppendAllText($commandes, "quit`n") }
-        }
-        if (-not $p.WaitForExit(60000)) { Dire "Le jeu ne se ferme pas. Ferme-le toi-même pour continuer." Yellow; $p.WaitForExit() }
+        Fermer-Jeu $p $commandes
         Sauver-Journal "test-$($t.id)" (Dernier-Journal $debut.AddSeconds(-2))
         if ($fixe) { break }
         if ($p.ExitCode -eq 0 -and -not $Auto) {
@@ -441,9 +575,9 @@ try {
     New-Item -ItemType Directory -Force $Res | Out-Null
     Lire-Etat
     Installer
-    if ($Auto) { Enchainer; exit 0 }
+    if ($Auto) { if ($Teinte) { Diagnostiquer } else { Enchainer }; exit 0 }
     while ($true) {
-        Dire "`n1. $(if (@($Etat.resultats).Count) { 'Continuer les tests' } else { 'Commencer les tests' })`n2. Refaire un test`n3. Jouer (avec les meilleurs réglages une fois les tests finis)`n4. Quitter"
+        Dire "`n1. $(if (@($Etat.resultats).Count) { 'Continuer les tests' } else { 'Commencer les tests' })`n2. Refaire un test`n3. Jouer (avec les meilleurs réglages une fois les tests finis)`n4. Quitter`n5. Chercher la cause de la teinte jaune"
         switch ((Read-Host 'Ton choix').Trim()) {
             '1' { Enchainer }
             '2' {
@@ -453,6 +587,7 @@ try {
             }
             '3' { Jouer }
             '4' { exit 0 }
+            '5' { Diagnostiquer }
         }
     }
 } catch {

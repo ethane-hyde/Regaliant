@@ -13,4 +13,6 @@ Deux bips annoncent la fin de la mesure et le jeu se ferme tout seul.
 Tu peux arrêter entre deux tests : relance Tester.bat et choisis « Continuer les tests ».
 À la fin, envoie le fichier resultats.zip.
 
+Image jaune ou verte ? Choisis « Chercher la cause de la teinte jaune », puis envoie teinte.zip.
+
 Tout reste dans ce dossier. Pour désinstaller, efface-le ; tes sauvegardes des tests sont dans jeu\user\saves.
