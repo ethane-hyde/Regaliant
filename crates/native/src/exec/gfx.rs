@@ -298,6 +298,52 @@ fn blend_states(d: &GfxDesc) -> Vec<vk::PipelineColorBlendAttachmentState> {
         .collect()
 }
 
+/// How a target written in red, green and blue but not alpha is made in a pipeline linked from
+/// libraries on AMD's driver. There the blue of such a target was lost: of a whole frame's draws on
+/// an RX 6700S (driver 26.5.2) two had that write mask, the scene's composite and its half-size
+/// one, and theirs were the two targets whose blue was wrong (zero in one, red's value in the
+/// other), the scene shown yellow-green; every target written whole was right.
+#[derive(Clone, Copy, PartialEq)]
+enum RgbWrites {
+    /// Every channel written, the target's own alpha kept by blending: the default.
+    Blend,
+    /// The pair made whole, not linked (`DS_NATIVE_RGB_WRITES=whole`).
+    Whole,
+    /// The write mask as the title gives it (`DS_NATIVE_RGB_WRITES=mask`).
+    Mask,
+}
+
+fn rgb_writes() -> RgbWrites {
+    static M: std::sync::OnceLock<RgbWrites> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DS_NATIVE_RGB_WRITES").ok().as_deref() {
+        Some("whole") => RgbWrites::Whole,
+        Some("mask") => RgbWrites::Mask,
+        _ => RgbWrites::Blend,
+    })
+}
+
+/// Whether target `i` of `d` is written in red, green and blue but not in the alpha it has (of the
+/// formats that blend).
+fn rgb_only(d: &GfxDesc, i: usize) -> bool {
+    use vk::Format as F;
+    d.masks[i] == 7
+        && matches!(
+            d.colors[i],
+            F::R16G16B16A16_SFLOAT | F::R16G16B16A16_UNORM | F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB | F::A2B10G10R10_UNORM_PACK32 | F::A2R10G10B10_UNORM_PACK32
+        )
+}
+
+/// `a`, a target's state that writes red, green and blue alone, writing every channel with the
+/// target's own alpha put back by blending: the same result.
+fn alpha_kept(a: vk::PipelineColorBlendAttachmentState) -> vk::PipelineColorBlendAttachmentState {
+    let a = if a.blend_enable == vk::TRUE {
+        a
+    } else {
+        a.blend_enable(true).src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(vk::BlendFactor::ZERO).color_blend_op(vk::BlendOp::ADD)
+    };
+    a.src_alpha_blend_factor(vk::BlendFactor::ZERO).dst_alpha_blend_factor(vk::BlendFactor::ONE).alpha_blend_op(vk::BlendOp::ADD).color_write_mask(vk::ColorComponentFlags::RGBA)
+}
+
 /// A module of `code` (`DS_NATIVE_COLD=1`: unique to the boot, `gpu::cold`).
 fn stage_module(dev: &ash::Device, code: &[u32]) -> Result<vk::ShaderModule, String> {
     let code = crate::gpu::cold_code(code);
@@ -408,6 +454,11 @@ impl GfxLibs {
             Some(k) if linked => k.lock().unwrap_or_else(|e| e.into_inner()).extend(ms),
             _ => ms.for_each(|m| unsafe { dev.destroy_shader_module(m, None) }),
         }
+    }
+
+    /// Whether the driver is AMD's (the one whose modules are kept, `modules`).
+    fn amd(&self) -> bool {
+        self.modules.is_some()
     }
 
     /// Whether a stage's bindings fit the shared layout from `base`.
@@ -585,7 +636,12 @@ impl GfxLibs {
             k.get()
         };
         let fo = self.lib(b'o', okey, &|| {
-            let atts = blend_states(d);
+            let mut atts = blend_states(d);
+            if self.amd() && rgb_writes() == RgbWrites::Blend {
+                for (i, a) in atts.iter_mut().enumerate().filter(|(i, _)| rgb_only(d, *i)) {
+                    *a = alpha_kept(*a);
+                }
+            }
             let formats: Vec<vk::Format> = d.colors[..atts.len()].to_vec();
             let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -752,7 +808,9 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
     // NATIVE-DESIGN.md 9 step 4; else, or for a pair whose bindings do not fit their layout, made
     // whole.)
     if let Some(l) = f.gfx_libs.as_ref().filter(|_| gpl_in_play()) {
-        if GfxLibs::stage_fits(&vo.bindings, 0) && po.as_ref().is_none_or(|p| GfxLibs::stage_fits(&p.bindings, GFX_PS_BASE)) {
+        if l.amd() && rgb_writes() == RgbWrites::Whole && (0..d.colors.len()).any(|i| rgb_only(d, i)) {
+            l.refuse(format!("vs {vh:016x} ps {ph:016x}: a target written without its alpha"));
+        } else if GfxLibs::stage_fits(&vo.bindings, 0) && po.as_ref().is_none_or(|p| GfxLibs::stage_fits(&p.bindings, GFX_PS_BASE)) {
             match l.link(f, &vo, po.as_ref(), d) {
                 Ok(p) => return Ok(BuiltGfx { pipeline: p, layout: l.layout, set_layout: l.set_layout, shared: true, bindings, made_in: t.elapsed(), translated_in, cpu_in: std::time::Duration::ZERO, marked, heavy }),
                 Err(e) => l.refuse(format!("vs {vh:016x} ps {ph:016x}: {e}")),
